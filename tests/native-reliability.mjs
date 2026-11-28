@@ -1,15 +1,31 @@
 // Installed AgentLoop/ToolRuntime/SubagentRuntime, real isolated files, scripted model only.
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-const { apply, RUNTIME_BUILD } = await import(process.env.AGENTRIX_PACKAGE_ROOT
+const { apply, inject, RUNTIME_BUILD } = await import(process.env.AGENTRIX_PACKAGE_ROOT
   ? pathToFileURL(path.join(process.env.AGENTRIX_PACKAGE_ROOT, 'index.js')).href : new URL('../index.js', import.meta.url).href)
 
 const scenario = process.argv[2] ?? 'direct'
-assert.ok(['direct', 'separate-error', 'acceptance-save', 'cancel-cleanup', 'delivery-persistence', 'audited-resolutions', 'project-directory', 'checkpoint-recovery', 'checkpoint-loop'].includes(scenario))
+assert.ok(['direct', 'separate-error', 'acceptance-save', 'cancel-cleanup', 'delivery-persistence', 'audited-resolutions', 'project-directory', 'checkpoint-recovery', 'checkpoint-loop',
+  'background-shell', 'background-nonzero', 'background-maven', 'background-cancel', 'background-reload'].includes(scenario))
 const checkpointScenario = scenario.startsWith('checkpoint-')
+const backgroundScenario = scenario.startsWith('background-')
+const maven = scenario === 'background-maven'
+const cancelBackground = scenario === 'background-cancel'
+const nonzeroBackground = scenario === 'background-nonzero'
+const reloadBackground = scenario === 'background-reload'
+let buildWorkdir, buildCommand, buildArtifact
+if (maven) {
+  const { DSH_ACCEPTANCE_PROJECT } = process.env
+  assert.ok(DSH_ACCEPTANCE_PROJECT && path.isAbsolute(DSH_ACCEPTANCE_PROJECT))
+  const config = JSON.parse(await readFile(path.join(DSH_ACCEPTANCE_PROJECT, 'devflow.json'), 'utf8'))
+  assert.equal(config.commands.build.command, 'mvn clean package -DskipTests')
+  buildWorkdir = path.join(DSH_ACCEPTANCE_PROJECT, config.commands.build.cwd)
+  buildCommand = config.commands.build.command
+  buildArtifact = path.join(DSH_ACCEPTANCE_PROJECT, 'epoint-web-v9.5.2', 'target', 'epoint-web.war')
+}
 if (!process.env.DSH_MODULE_ROOT) throw new Error('DSH_MODULE_ROOT is required')
 const native = name => import(pathToFileURL(path.join(process.env.DSH_MODULE_ROOT, name, 'lib/index.js')).href)
 const { Context } = await native('cordis')
@@ -22,7 +38,7 @@ delete process.env.DSH_DELEGATION_FIRST
 const ctx = new Context(), routes = new Map(), phases = new Map(), events = [], releases = new Map(), edits = []
 const workerGate = Promise.withResolvers()
 const activations = new Map()
-let cleanupFixed = false
+let cleanupFixed = false, injectCleanupFault = false
 let projectInspected = false, projectVersionsInspected = false, projectWorkerReadEntered = false, projectCoordinatorRead = false, projectWorkerSawSupplement = false
 let projectCoordinatorBuilt = false, projectSupplementMessageId, projectDirectDecisionSubmitted = false
 let projectMisrouteGuarded = false, nativeTeamMessages = 0
@@ -30,8 +46,13 @@ let checkpointReadCallId, checkpointFeedbackSeen = false, checkpointLimited = fa
 const projectSupplement = '补充要求：继续原任务，并读取 independent.txt 确认内容仍为 verified。'
 const projectDirectory = scenario === 'project-directory' ? path.join(directory, 'project') : directory
 const output = path.join(projectDirectory, 'owned.txt'), independent = path.join(directory, 'independent.txt')
-let parent, handle, sequence = 0, requestCount = 0, fault = false, runsFile, closing = false
+let parent, handle, plugin, sequence = 0, requestCount = 0, fault = false, runsFile, closing = false
+let nativeConfirmations = 0, observedPending = false
 ctx.provide('webServer', { register(route) { routes.set(route.path, route.handler); return () => routes.delete(route.path) } })
+if (scenario === 'cancel-cleanup') ctx.provide('userQuestions', { async ask({ questions, agent }) {
+  assert.equal(agent, parent)
+  return { answers: [{ id: questions[0].id, selected: ['取消当前计划'] }] }
+} })
 if (scenario !== 'project-directory') ctx.provide('workingDirectory', { get: () => directory, async ensure() { return directory }, async set() {} })
 for (const [module, name] of [['dsh-session-projection', 'SessionProjectionRegistry'], ['dsh-session', 'SessionStore'],
   ['dsh-agent', 'AgentRegistry'], ['dsh-system-prompt', 'SystemPrompt'], ['dsh-llm', 'LlmRuntime'],
@@ -44,13 +65,30 @@ if (scenario === 'project-directory') {
   ctx.plugin(await native('dsh-experimental-tool-agent-team'))
   ctx.plugin((await native('dsh-fs-local')).default, { cwd: directory })
   ctx.plugin((await native('dsh-working-directory')).default, { defaultDirectory: directory })
+}
+if (scenario === 'project-directory' || backgroundScenario) {
   ctx.plugin((await native('dsh-subprocess-local')).default)
   ctx.plugin((await native('dsh-pwsh-local')).default, { cwd: directory })
   ctx.plugin(await native('dsh-shell-env'))
-  ctx.plugin(await native('dsh-tool-pwsh'), { enableRunInBackground: false })
+  if (backgroundScenario) {
+    ctx.plugin((await native('dsh-jobs-local')).default)
+    ctx.plugin(await native('dsh-tool-jobs'))
+  }
+  ctx.plugin(await native('dsh-tool-pwsh'), { enableRunInBackground: backgroundScenario })
+}
+if (cancelBackground) {
+  ctx.plugin((await native('dsh-user-questions')).default)
+  ctx.on('user-questions/request', request => {
+    assert.equal(request.agent, parent)
+    const question = request.questions[0]
+    nativeConfirmations++
+    assert.equal(question.options.length, 2)
+    return { answers: [{ id: question.id, selected: ['取消当前计划'] }] }
+  }, { global: true })
 }
 async function until(predicate, label) {
-  for (let index = 0; index < 800; index++) { if (await predicate()) return; await new Promise(resolve => setTimeout(resolve, 10)) }
+  const deadline = Date.now() + (maven ? 600_000 : backgroundScenario ? 45_000 : scenario === 'project-directory' ? 30_000 : 8_000)
+  do { if (await predicate()) return; await new Promise(resolve => setTimeout(resolve, backgroundScenario ? 100 : 10)) } while (Date.now() < deadline)
   throw new Error('Timed out: ' + label)
 }
 async function request(endpoint, body) {
@@ -161,8 +199,12 @@ class Adapter extends LlmAdapter {
         block = { type: 'text', text: '已取消，原子任务均已确认清理。' }
       }
     } else if (scenario === 'cancel-cleanup' && state.sessions[0]?.pendingMessages?.some(message => message.text === '取消全部隔离任务')) {
-      block = tool('delegation_cancel', { reason: '用户明确取消所有隔离任务',
-        messageId: state.sessions[0].pendingMessages.find(message => message.text === '取消全部隔离任务').messageId })
+      block = tool('delegation_cancel', { reason: '用户明确取消所有隔离任务' })
+    } else if (cancelBackground && plan?.cancelled) {
+      block = { type: 'text', text: '后台作业已收到取消请求。' }
+    } else if (nonzeroBackground && task?.checks[0].result) {
+      assert.equal(task.checks[0].result.status, 'failed')
+      block = { type: 'text', text: '后台命令退出失败，原任务等待核对。' }
     } else if (scenario === 'separate-error' && state.sessions[0]?.pendingMessages?.some(message => message.text === '核对另一份独立文档')) {
       block = tool('delegation_decide', { relation: 'new', mode: 'direct', reason: '另一份文档独立处理，原子任务继续。' })
     } else if (scenario === 'separate-error' && state.sessions[0]?.source?.text === '核对另一份独立文档') {
@@ -181,6 +223,15 @@ class Adapter extends LlmAdapter {
       if (scenario === 'project-directory') Object.assign(task, { writes: ['owned.txt'], outputs: ['owned.txt'],
         checks: [{ tool: 'read', arguments: { file_path: 'owned.txt' } }, { tool: 'pwsh', arguments: { command: "Get-Content -LiteralPath './owned.txt' -Raw", description: '读取工程目录中的实际交付物' } },
           { tool: 'read', arguments: { file_path: independent } }] })
+      if (maven) Object.assign(task, { title: '隔离 Maven 构建', outputs: [buildArtifact], writes: [],
+        criteria: ['原样 Maven 命令成功退出并生成 WAR'], acceptance: [{ criterionId: 'C1', evidence: 'execution', checks: [0] }] })
+      if (backgroundScenario) task.checks = [{ tool: 'pwsh', arguments: {
+        description: '执行隔离构建检查',
+        workdir: buildWorkdir ?? directory,
+        command: buildCommand ?? (cancelBackground ? 'Start-Sleep -Seconds 90' :
+          reloadBackground ? 'Start-Sleep -Seconds 15' : nonzeroBackground ? 'Start-Sleep -Seconds 10; exit 7' : "Start-Sleep -Seconds 10; Write-Output 'native background proof'"),
+        ...(cancelBackground || reloadBackground ? { run_in_background: true } : maven ? {} : { timeoutMs: 4000 }),
+      } }]
       block = tool('delegation_plan', { relation: 'new', start: true, goal: '核对隔离文件', decisionReason: '执行者读取独立文件，主控验证验收。',
         ...(scenario === 'project-directory' ? { directory: projectDirectory } : {}),
         tasks: scenario === 'cancel-cleanup' ? [{ ...task, writes: [] }, { ...task, id: 'b', writes: [] }] : [task] })
@@ -218,6 +269,11 @@ class Adapter extends LlmAdapter {
     } else if (scenario === 'checkpoint-loop' && task.supervision?.pending?.code === 'CHECKPOINT_ARGUMENTS' && !checkpointAdvisoryHandled) {
       checkpointAdvisoryHandled = true
       block = tool('delegation_control', { action: 'steer', taskId: 'a', message: '继续原任务；阶段记录暂不可用，核对已有读取后直接提交正式报告，不新开代理。' })
+    } else if (backgroundScenario && task.checks[0].command?.jobId) {
+      observedPending = true
+      assert.equal(task.checks[0].result, null)
+      block = cancelBackground ? tool('delegation_cancel', { reason: '停止隔离后台构建' }) : reloadBackground
+        ? { type: 'text', text: '隔离命令正在后台运行。' } : tool('delegation_wait')
     } else if (task.status === 'running') block = tool('delegation_wait')
     else if (task.status === 'review' && !task.checks[0].result) block = tool('delegation_verify', { taskId: 'a' })
     else if (task.status === 'review') {
@@ -237,7 +293,8 @@ class Adapter extends LlmAdapter {
       }
       block = tool('delegation_review', { taskId: 'a', verdict: 'accept', findings: scenario === 'project-directory'
         ? task.criteria.map((_, index) => ({ criterionId: 'C' + (index + 1), finding: '实际读取及原执行者补充报告符合要求', evidence: [task.checks[index ? 2 : 0].result.ref] }))
-        : [{ criterionId: 'C1', finding: '实际读取符合要求', evidence: [task.checks[0].result.ref] }],
+        : [{ criterionId: 'C1', ...(maven ? { status: 'pass', finding: '实际 Maven 构建退出码为 0，已核对 WAR' }
+          : { finding: '实际读取符合要求' }), evidence: [task.checks[0].result.ref] }],
         ...(scenario === 'audited-resolutions' ? { resolutions: task.reworkIds.map(id => ({ id, status: 'ADDRESSED', evidence: [task.checks[0].result.ref] })) } : {}) })
       }
     } else throw new Error('Unexpected task state: ' + task.status)
@@ -250,6 +307,7 @@ class Adapter extends LlmAdapter {
 const requestState = () => request('state')
 try {
   await until(() => ctx.get('agentLoop') && ctx.get('subagents'), 'native services')
+  if (backgroundScenario) await until(() => ctx.get('jobs') && ctx.tools.get('pwsh'), 'native background jobs and PowerShell')
   if (scenario === 'project-directory') {
     await until(() => ctx.get('agentTeams'), 'native Team service')
     const sendMessage = ctx.agentTeams.sendMessage.bind(ctx.agentTeams)
@@ -279,10 +337,13 @@ try {
       return { text }
     } }))
   const start = ctx.subagents.startActivation.bind(ctx.subagents)
-  const drain = ctx.subagents.drainChildren.bind(ctx.subagents)
-  ctx.subagents.drainChildren = async (agent, ids) => {
-    if (scenario === 'cancel-cleanup' && !cleanupFixed && ids.includes([...activations.keys()][0])) throw new Error('scripted native drain failure')
-    return drain(agent, ids)
+  injectCleanupFault = scenario === 'cancel-cleanup' && typeof ctx.subagents.drainChildren === 'function'
+  if (injectCleanupFault) {
+    const drain = ctx.subagents.drainChildren.bind(ctx.subagents)
+    ctx.subagents.drainChildren = async (agent, ids) => {
+      if (!cleanupFixed && ids.includes([...activations.keys()][0])) throw new Error('scripted native drain failure')
+      return drain(agent, ids)
+    }
   }
   ctx.subagents.startActivation = async (...args) => {
     const receipt = await start(...args), dispose = receipt.dispose.bind(receipt)
@@ -295,7 +356,7 @@ try {
     activations.set(receipt.childId, args[0])
     receipt.dispose = async () => {
       releases.set(receipt.childId, (releases.get(receipt.childId) ?? 0) + 1)
-      if (scenario === 'cancel-cleanup' && receipt.childId === [...activations.keys()][0]) throw new Error('scripted native dispose failure')
+      if (injectCleanupFault && receipt.childId === [...activations.keys()][0]) throw new Error('scripted native dispose failure')
       return dispose()
     }
     return receipt
@@ -303,7 +364,9 @@ try {
   ctx.on('session/event', (session, event) => events.push({ sessionId: session.id, ...event }), { global: true })
   await mkdir(projectDirectory, { recursive: true })
   await writeFile(output, 'verified'); await writeFile(independent, 'verified')
-  apply(ctx)
+  const pluginDefinition = { name: 'agentrix-reload-test', inject, apply }
+  if (reloadBackground) plugin = ctx.plugin(pluginDefinition)
+  else apply(ctx)
   await until(() => routes.has('/dsh-delegation-first/api/state'), 'plugin routes')
   const config = await request('config', { models: { worker: { provider: 'scripted', model: 'worker' } } })
   runsFile = config.file.replace(/\.json$/, '.runs.json')
@@ -317,6 +380,22 @@ try {
   if (scenario === 'cancel-cleanup') {
     await until(async () => (await requestState()).plans[0]?.tasks.every(task => task.status === 'running'), 'two native workers running')
     parent.steer(createUserMessage({ content: [{ type: 'text', text: '取消全部隔离任务' }], source: { kind: 'user' } }))
+  }
+  if (reloadBackground) {
+    await until(() => observedPending, 'original background command returned')
+    const original = (await requestState()).plans[0], jobId = original.tasks[0].checks[0].command.jobId
+    const snapshot = () => ctx.jobs.get(jobId, 'root')
+    assert.equal(snapshot().status, 'running')
+    await plugin.dispose()
+    await until(() => !routes.has('/dsh-delegation-first/api/state'), 'only Agentrix was unloaded')
+    assert.equal(snapshot().status, 'running')
+    await until(() => events.some(event => event.type === 'job/settled' && event.data.jobId === jobId), 'native job settled while Agentrix was unloaded')
+    plugin = ctx.plugin(pluginDefinition)
+    await until(() => routes.has('/dsh-delegation-first/api/state'), 'Agentrix reloaded')
+    await until(async () => (await requestState()).plans[0]?.tasks[0].status === 'accepted', 'restored card accepted without restarting')
+    const recovered = (await requestState()).plans[0]
+    assert.equal(recovered.archive.id, original.archive.id)
+    assert.equal(recovered.tasks[0].checks[0].result.jobId, jobId)
   }
   if (scenario === 'project-directory') {
     await until(() => {
@@ -336,9 +415,10 @@ try {
   try {
     await until(() => events.some(event => event.sessionId === 'root' && event.type === 'turn/end') && parent.status === 'idle', 'coordinator settled')
   } catch (error) {
-    if (scenario !== 'project-directory' && !checkpointScenario) throw error
+    if (scenario !== 'project-directory' && !checkpointScenario && !backgroundScenario) throw error
     throw new Error(error.message + '\n' + JSON.stringify({ phases: [...phases], events: events.slice(-15), state: await requestState() }))
   }
+  if (cancelBackground) await until(async () => (await requestState()).plans[0]?.cancellation?.cleanup?.status === 'completed', 'background cancellation settled')
   const result = await requestState()
   assert.equal(result.runtimeBuild, RUNTIME_BUILD)
   assert.equal(result.executionPolicyVersion, 1)
@@ -353,13 +433,52 @@ try {
     assert.equal(result.plans[0].completion, null); assert.equal(releases.size, 0)
     assert.equal(await readFile(independent, 'utf8'), 'updated')
   } else if (scenario === 'cancel-cleanup') {
-    assert.equal(cleanupFixed, true)
+    assert.equal(cleanupFixed, injectCleanupFault)
     assert.equal(result.plans[0].completion.outcome, 'cancelled')
     assert.equal(result.plans[0].cancellation.cleanup.status, 'completed')
-    assert.equal(result.plans[0].cancellation.cleanup.failures.length, 1)
+    assert.equal(result.plans[0].cancellation.cleanup.failures.length, injectCleanupFault ? 1 : 0)
     assert.equal(activations.size, 2)
     assert.ok([...releases.values()].every(count => count === 1))
     assert.ok([...activations.keys()].every(id => !ctx.agents.get(id)), 'native child registries are empty after drain retry')
+    console.log(JSON.stringify({ scenario, releasedChildren: releases.size, testedDrainRetry: injectCleanupFault }))
+  } else if (backgroundScenario) {
+    const plan = result.plans[0], task = plan.tasks[0], proof = task.checks[0].result
+    const jobEvents = events.filter(event => event.sessionId === 'root' && event.data.kind === 'pwsh' &&
+      ['job/registered', 'job/settled'].includes(event.type))
+    assert.equal(jobEvents.filter(event => event.type === 'job/registered').length, 1)
+    const terminal = jobEvents.find(event => event.type === 'job/settled')
+    assert.equal(proof?.jobId, terminal?.data.jobId)
+    assert.equal(proof?.callId, terminal?.data.toolCall?.callId)
+    assert.equal(task.attempts, 1)
+    if (cancelBackground) {
+      assert.ok(observedPending)
+      assert.equal(nativeConfirmations, 1)
+      assert.equal(plan.completion?.outcome, 'cancelled')
+      assert.equal(plan.cancellation.source, 'user-confirmation')
+      assert.equal(proof.status, 'cancelled')
+      assert.equal(await readFile(output, 'utf8'), 'verified')
+    } else if (nonzeroBackground) {
+      assert.ok(observedPending)
+      assert.equal(proof.status, 'failed')
+      assert.equal(proof.exitCode, 7)
+      assert.equal(proof.passed, false)
+      assert.notEqual(plan.completion?.outcome, 'completed')
+    } else {
+      assert.equal(plan.completion?.outcome, 'completed', JSON.stringify(task.checks[0].result))
+      assert.equal(proof.exitCode, 0)
+      assert.ok(proof.passed)
+      if (maven) {
+        assert.ok(observedPending, 'the original Maven build must outlive the production 120-second foreground threshold')
+        assert.ok(terminal.data.finishedAt - terminal.data.startedAt >= 120_000)
+        assert.deepEqual(proof.artifacts.roots, [buildArtifact])
+        assert.equal(proof.artifacts.status, 'tracked')
+        assert.ok(proof.artifacts.bytes > 0)
+        assert.equal(proof.artifacts.bytes, (await lstat(buildArtifact)).size)
+      } else assert.ok(observedPending)
+    }
+    console.log(JSON.stringify({ scenario, accepted: plan.completion?.accepted, status: proof.status, exitCode: proof.exitCode,
+      jobDurationMs: terminal.data.finishedAt - terminal.data.startedAt, workerAttempts: task.attempts, nativeConfirmations,
+      ...(maven ? { artifactBytes: proof.artifacts.bytes } : {}) }))
   } else if (checkpointScenario) {
     const plan = result.plans[0], task = plan.tasks[0]
     assert.equal(plan.completion?.outcome, 'completed', JSON.stringify({ issue: plan.coordinationIssue,

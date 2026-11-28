@@ -3,12 +3,39 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 
 const MAX_ENTRIES = 512
-const MAX_BYTES = 256 * 1024 * 1024
+const MAX_MIB = 512
+const MAX_BYTES = MAX_MIB * 1024 * 1024
+const MAX_BYTES_MESSAGE = `声明产物内容超过 ${MAX_MIB} MiB，无法在受控范围内验证；请缩小 outputs 后重新验证`
 
 export function evidenceKind(tool) {
   if (['read', 'grep', 'glob'].includes(tool)) return 'static'
   if (['pwsh', 'bash'].includes(tool)) return 'execution'
   throw new Error('未知验证工具，不能确定证据类型：' + tool)
+}
+
+export const isShell = tool => tool === 'pwsh' || tool === 'bash'
+export const commandActive = command => ['running', 'stopping'].includes(command?.status)
+
+export function foregroundOutcome(result) {
+  const value = result.value, exitCode = Number.isSafeInteger(value?.exitCode) ? value.exitCode : null
+  if (value?.timedOut) return { status: 'timed_out', exitCode }
+  if (value?.aborted || value?.stopped || value?.signal) return { status: 'cancelled', exitCode }
+  if (result.isError || value?.sandbox?.denied) return { status: 'failed', exitCode }
+  return { status: exitCode === null ? 'interrupted' : exitCode === 0 ? 'passed' : 'failed', exitCode }
+}
+
+export function backgroundOutcome(job) {
+  const detail = job.detail ?? ''
+  if (job.producerReported === false) return { status: 'interrupted', exitCode: null, unconfirmed: true, detail }
+  if (job.status === 'killed') return { status: 'cancelled', exitCode: null, detail }
+  if (job.status === 'failed') return { status: 'failed', exitCode: null, detail }
+  if (job.status !== 'completed') return null
+  // Older DSH shell producers report the exit code in registry terminal metadata.
+  // Stdout and the model-facing tool text are not trusted for this decision.
+  const match = /^exit code: (-?\d+)(?:;|$)/.exec(detail)
+  const reported = job.exitCode ?? (match && Number(match[1]))
+  const exitCode = Number.isSafeInteger(reported) ? reported : null
+  return { status: exitCode === null ? 'interrupted' : exitCode === 0 ? 'passed' : 'failed', exitCode, detail }
 }
 
 export function assertCriterionEvidence(task, finding) {
@@ -55,7 +82,7 @@ export async function snapshotArtifacts(outputs, cwd) {
       return
     }
     if (!info.isFile()) throw new Error('声明产物不是常规文件或目录，无法生成验证指纹：' + file)
-    if (info.size > BigInt(MAX_BYTES - bytes)) throw new Error('声明产物内容超过 256 MiB，无法在受控范围内验证；请缩小 outputs 后重新验证')
+    if (info.size > BigInt(MAX_BYTES - bytes)) throw new Error(MAX_BYTES_MESSAGE)
     const handle = await open(file, 'r')
     try {
       const before = await handle.stat({ bigint: true }), hash = createHash('sha256'), buffer = Buffer.alloc(64 * 1024)
@@ -64,7 +91,7 @@ export async function snapshotArtifacts(outputs, cwd) {
         const { bytesRead } = await handle.read(buffer, 0, buffer.length, null)
         if (!bytesRead) break
         bytes += bytesRead
-        if (bytes > MAX_BYTES) throw new Error('声明产物内容超过 256 MiB，无法在受控范围内验证；请缩小 outputs 后重新验证')
+        if (bytes > MAX_BYTES) throw new Error(MAX_BYTES_MESSAGE)
         hash.update(buffer.subarray(0, bytesRead))
       }
       const after = await handle.stat({ bigint: true })

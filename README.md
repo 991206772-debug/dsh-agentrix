@@ -130,7 +130,8 @@ npm pack --dry-run
 - `tests/native-contract.mjs`：真实 Cordis、ToolRuntime 和 LlmRuntime，子代理使用替身。
 - `tests/native-lifecycle.mjs`：真实 AgentLoop、ToolRuntime 和 SubagentRuntime，外部模型使用脚本化适配器。
 - `tests/native-reliability.mjs`：上述原生运行时的直接执行、跨需求失败隔离和验收保存失败恢复回放，分别使用 `direct`、`separate-error`、`acceptance-save` 参数。
-- `tests/native-reliability.mjs cancel-cleanup`：两个原生子代理运行中注入释放与备用清理故障，核对全部收到取消、原任务可补清理且没有替代启动。
+- `tests/native-reliability.mjs cancel-cleanup` 核对两个原生子代理收到取消，且没有替代启动。宿主支持按子代理清理时，还会注入释放故障并验证补清理。
+- `tests/native-reliability.mjs` 的 `background-shell`、`background-nonzero`、`background-cancel`、`background-reload` 分别核对转后台成功、非零退出、取消和插件重载。`background-maven` 使用 `DSH_ACCEPTANCE_PROJECT` 指定 aicode 的隔离副本，沿用工程命令并核对 WAR 指纹。
 - `tests/native-reliability.mjs delivery-persistence`：原生交付记录实际写入 JSONL，关闭后从同一目录恢复，核对交付仅保存一次且不新增模型请求。
 - `tests/native-reliability.mjs project-directory`：父会话位于上层目录时，在指定子工程派单，使用安装版原生 PowerShell 实际读取产物，核对保护、验证和最终交付路径一致，执行者不显示被禁止的普通消息入口。
 - `tests/package-upgrade.mjs <基线提交>`：临时目录内安装基线 tgz、升级当前 tgz、回退基线，校验全部安装文件并对实际安装包运行原生回放；需设置 `DSH_EXECUTABLE` 和 `DSH_MODULE_ROOT`。此项不操作真实 Profile，也不代替真实服务商验证。

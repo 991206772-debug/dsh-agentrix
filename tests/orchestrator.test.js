@@ -2714,11 +2714,11 @@ test('a coordinator reason alone cannot cancel healthy siblings after one servic
   } } } })
   f.pending[0].resolve({ stopReason: 'error', output: [] })
   await waitFor(() => f.snapshot().tasks[0].status === 'blocked')
-  await assert.rejects(f.execute('delegation_cancel', { reason: '其他任务同模型必然也失败，取消整个计划' }), /真实用户消息/)
+  await assert.rejects(f.execute('delegation_cancel', { reason: '其他任务同模型必然也失败，取消整个计划' }), /确认弹窗/)
   assert.equal(f.snapshot().cancelled, false)
   assert.equal(f.snapshot().tasks[1].status, 'running')
   assert.equal(f.pending[1].receipt.disposeCount, undefined)
-  await assert.rejects(f.execute('delegation_cancel', { reason: '用户取消', messageId: 'invented' }), /真实用户消息/)
+  await assert.rejects(f.execute('delegation_cancel', { reason: '用户取消', messageId: 'invented' }), /确认弹窗/)
   assert.equal(f.calls.length, 2)
 })
 
@@ -2826,7 +2826,7 @@ test('whole-plan cancellation reaches every worker and reviewer despite cleanup 
   const retried = await f.execute('delegation_cancel')
   assert.equal(retried.completion.cleanup.status, 'completed')
   assert.equal(f.snapshot().cancellation.at, original.at)
-  assert.equal(f.snapshot().cancellation.messageId, original.messageId)
+  assert.equal(f.snapshot().cancellation.confirmationId, original.confirmationId)
   assert.equal(f.snapshot().tasks[0].release.status, 'drained')
   assert.equal(f.snapshot().tasks[1].audit.release.status, 'drained')
   assert.equal(f.pending[2].receipt.disposeCount, 1)
@@ -2886,10 +2886,38 @@ test('concurrent cancellation calls share cleanup and retain one cancellation so
   assert.equal(f.snapshot().cancellation.cleanup.status, 'completed')
 })
 
-test('a previous cancellation message cannot authorize a new cancellation after explicit task retry', async () => {
+test('only the native confirmation for this plan authorizes cancellation', async () => {
+  const f = await fixture()
+  await f.plan([card('a')]); await f.execute('delegation_run')
+  f.emit('session/event', f.parent, { type: 'user/message', data: { id: 'progress', source: { kind: 'user' }, content: '现在进度如何？' } })
+  const confirmations = []
+  let answer = request => ({ answers: [{ id: request.questions[0].id, selected: ['继续当前计划'] }] })
+  f.ctx.userQuestions = { async ask(request) { confirmations.push(request); return answer(request) } }
+  const refused = await f.execute('delegation_cancel', { reason: '核对是否取消', messageId: 'progress' })
+  assert.equal(refused.confirmed, false)
+  assert.equal(f.snapshot().cancelled, false)
+  assert.equal(confirmations.length, 1)
+  answer = () => { throw Object.assign(new Error('User dismissed the question'), { code: 'ASK_CANCELLED' }) }
+  const dismissed = await f.execute('delegation_cancel', { reason: '关闭弹窗' })
+  assert.equal(dismissed.confirmed, false)
+  assert.equal(f.snapshot().cancelled, false)
+  answer = () => ({ answers: [{ id: confirmations[0].questions[0].id, selected: ['取消当前计划'] }] })
+  await f.execute('delegation_cancel', { reason: '过期确认' })
+  assert.equal(f.snapshot().cancelled, false)
+  answer = request => ({ answers: [{ id: request.questions[0].id, selected: ['取消当前计划'] }] })
+  const done = await f.execute('delegation_cancel', { reason: '明确停止旧计划' })
+  assert.equal(done.status, 'cancelled')
+  assert.equal(confirmations.length, 4)
+  assert.equal(confirmations[3].agent, f.parent)
+  assert.match(confirmations[3].questions[0].id, /^dsh-delegation-first:cancel:/)
+  assert.equal(f.snapshot().cancellation.source, 'user-confirmation')
+  assert.equal(f.snapshot().cancellation.confirmationId, confirmations[3].questions[0].id)
+})
+
+test('a previous confirmation cannot authorize a new cancellation after explicit task retry', async () => {
   const f = await fixture(); await f.plan([card('a')]); await f.execute('delegation_run'); await f.cancel()
   await f.execute('delegation_control', { taskId: 'a', action: 'retry', message: '用户明确要求重试原任务' })
-  await assert.rejects(f.execute('delegation_cancel', { reason: '不能复用之前的取消消息' }), /真实用户消息/)
+  await assert.rejects(f.execute('delegation_cancel', { reason: '不能复用之前的确认' }), /确认弹窗/)
   assert.equal(f.snapshot().tasks[0].status, 'running')
   assert.equal(f.calls[1].signal.aborted, false)
 })
@@ -2935,7 +2963,7 @@ test('verified user cancellation retains its reason through host shutdown and ne
   await assert.rejects(f.execute('delegation_run'), /计划已明确取消/)
   assert.equal(f.calls.length, 1)
   const archived = await f.engine.readArchive(f.snapshot().archive.id)
-  assert.ok(archived.markdown.includes(cancellation.messageId))
+  assert.ok(archived.markdown.includes(cancellation.confirmationId))
 })
 
 test('legacy host-cancelled work stays stopped on reload and a real continue resumes the same task', async () => {
@@ -3110,7 +3138,8 @@ async function fixture(options = {}) {
   attachScope(parent)
   const config = { enabled: true, ...DEFAULT_OPTIONS, models: { worker: { provider: 'local', model: 'cheap' }, reviewer: { provider: 'local', model: 'deep' } }, ...options }
   const ctx = {
-    get(name) { return { subagents: ctx.subagents, llm: ctx.llm, agents: { get: id => id === parent.id ? parent : children.get(id), list: () => [parent, ...children.values()] } }[name] },
+    get(name) { return { subagents: ctx.subagents, llm: ctx.llm, jobs: ctx.jobs, userQuestions: ctx.userQuestions,
+      agents: { get: id => id === parent.id ? parent : children.get(id), list: () => [parent, ...children.values()] } }[name] },
     on(name, fn) { events.set(name, fn); return () => events.delete(name) },
     llm: { async resolveCallConfig(route) {
       if (route.provider === 'retired') throw Object.assign(new Error('no adapter registered for provider "retired"'), { code: 'NO_ADAPTER' })
@@ -3172,10 +3201,11 @@ async function fixture(options = {}) {
   const plan = (tasks, agent = parent) => execute('delegation_plan', { goal: '完成任务并由主控验收', decisionReason: '执行者核对隔离文件，主控保留独立上下文验证和验收。', tasks }, agent)
   const snapshot = (sessionId = parent.id) => engine.snapshot().find(plan => plan.sessionId === sessionId)
   return { get engine() { return engine }, ctx, calls, pending, config, execute, plan, snapshot, directory, file, parent, conclusions,
-    cancel(args = {}, agent = parent) {
-      const messageId = 'cancel-user-' + ++count
-      events.get('session/event')?.(agent, { type: 'user/message', data: { id: messageId, source: { kind: 'user' }, content: [{ type: 'text', text: args.reason ?? '取消当前计划' }] } })
-      return execute('delegation_cancel', { ...args, reason: args.reason ?? '用户明确取消', messageId }, agent)
+    async cancel(args = {}, agent = parent) {
+      const previous = ctx.userQuestions
+      ctx.userQuestions = { ask: async ({ questions }) => ({ answers: [{ id: questions[0].id, selected: ['取消当前计划'] }] }) }
+      try { return await execute('delegation_cancel', { ...args, reason: args.reason ?? '用户明确取消' }, agent) }
+      finally { ctx.userQuestions = previous }
     },
     definition: (name, index) => scopedTools.get(index === undefined ? parent.id : pending[index].receipt.childId)?.get(name) ?? tools.get(name),
     render: (name, args, value) => tools.get(name).output.render(args, value).map(block => block.text).join('\n'),
@@ -4452,7 +4482,6 @@ test('coordinator executes declared independent writes with a single expiring na
   assert.equal(f.pending.length, 1)
   assert.match(f.engine.coordinatorWriteBlock({ agent: f.parent, name: 'pwsh', arguments: args.arguments }), /未执行/)
   for (const writes of [['docs'], ['docs/result.md'], ['.']]) await assert.rejects(f.execute('delegation_execute', { ...args, writes }), /重叠/)
-  await assert.rejects(f.execute('delegation_execute', { ...args, arguments: { ...args.arguments, run_in_background: true } }), /前台/)
   await assert.rejects(f.execute('delegation_execute', { ...args, writes: [] }), /范围|路径/)
   await assert.rejects(f.execute('delegation_execute', args, f.children[0]), /子 Agent|主控/)
   assert.equal(calls.length, 1)
@@ -4557,6 +4586,133 @@ test('verification evidence identifies static reads and actual command execution
   const proof = await f.execute('delegation_verify', { taskId: 'typed' })
   assert.equal(proof.results[0].evidenceKind, 'static')
   assert.equal(proof.results[1].evidenceKind, 'execution')
+})
+
+test('a promoted build stays in progress, then settles the original check without another launch', async () => {
+  const f = await fixture()
+  f.parent.session.header.cwd = f.directory
+  await writeFile(path.join(f.directory, 'result.txt'), 'deliverable')
+  await f.plan([card('build', { checks: [
+    { tool: 'pwsh', arguments: { command: 'mock build' } },
+    { tool: 'read', arguments: { path: 'result.txt' } },
+  ] })])
+  await f.execute('delegation_run')
+  await f.complete(0, { stopReason: 'completed', output: [] })
+  const execute = f.ctx.tools.execute
+  let launches = 0, registration
+  f.ctx.tools.execute = async exec => {
+    if (exec.name !== 'pwsh') return execute(exec)
+    assert.ok(f.engine.allowsVerification(exec))
+    launches++
+    registration = { jobId: 'pwsh-build', owner: f.parent.id, kind: 'pwsh', toolCall: { callId: exec.callId } }
+    f.emit('session/event', f.parent, { type: 'job/registered', data: registration })
+    return { isError: false, value: { kind: 'promoted', jobId: registration.jobId, output: 'building' } }
+  }
+  const pending = await f.execute('delegation_verify', { taskId: 'build', checkIndex: 0 })
+  assert.equal(pending.passed, null)
+  assert.equal(pending.status, 'running')
+  assert.equal(f.snapshot().nextAction.type, 'wait')
+  assert.equal((await f.execute('delegation_verify', { taskId: 'build' })).results[0].callId, pending.callId)
+  const waiting = f.execute('delegation_wait')
+  await tick()
+  const terminal = { ...registration, status: 'completed', detail: 'exit code: 0', producerReported: true, finishedAt: Date.now() }
+  await f.emit('session/event', f.parent, { type: 'job/settled', data: { ...terminal, toolCall: { callId: 'unrelated' } } })
+  assert.equal(f.snapshot().tasks[0].checks[0].result, null)
+  await f.emit('session/event', f.parent, { type: 'job/settled', data: terminal })
+  await f.emit('session/event', f.parent, { type: 'job/settled', data: terminal })
+  assert.equal((await waiting).notifications.length, 1)
+  assert.equal(f.snapshot().tasks[0].checks[0].result.callId, pending.callId)
+  assert.equal(f.snapshot().tasks[0].checks[0].result.passed, true)
+  const resumed = await f.execute('delegation_verify', { taskId: 'build' })
+  assert.deepEqual(resumed.results.map(result => result.checkIndex), [1])
+  assert.equal(launches, 1)
+})
+
+test('reload recovers a known background command and keeps a missing terminal result interrupted', async () => {
+  for (const exitCode of [0, 3, null]) {
+    const f = await fixture()
+    f.parent.session.header.cwd = f.directory
+    await writeFile(path.join(f.directory, 'result.txt'), 'declared deliverable')
+    await f.plan([card('build', { checks: [{ tool: 'pwsh', arguments: { command: 'mock build' } }] })])
+    await f.execute('delegation_run')
+    await f.complete(0, { stopReason: 'completed', output: [] })
+    const jobId = 'reload-proof'
+    let calls = 0
+    f.ctx.tools.execute = async () => { calls++; return { isError: false, value: { kind: 'background', jobId } } }
+    const pending = await f.execute('delegation_verify', { taskId: 'build', checkIndex: 0 })
+    const data = { jobId, owner: f.parent.id, kind: 'pwsh', toolCall: { callId: pending.callId } }
+    if (exitCode !== null) f.parent.session.append('job/settled', { ...data, status: 'completed', detail: `exit code: ${exitCode}`, producerReported: true })
+    await f.reload()
+    const result = f.snapshot().tasks[0].checks[0].result
+    assert.equal(result.callId, pending.callId)
+    assert.equal(result.status, exitCode === null ? 'interrupted' : exitCode === 0 ? 'passed' : 'failed')
+    assert.equal(result.exitCode, exitCode)
+    assert.equal(result.passed, exitCode === 0)
+    assert.equal(calls, 1)
+    assert.equal(f.pending.length, 1)
+    if (exitCode === null) {
+      assert.equal(f.snapshot().nextAction.type, 'handle_failure')
+      await assert.rejects(f.execute('delegation_verify', { taskId: 'build' }), /checkIndex/)
+      assert.equal(calls, 1, 'the interrupted check requires an explicit retry')
+    }
+  }
+})
+
+test('a job still running after reload cannot verify a changed deliverable on settlement', async () => {
+  const f = await fixture()
+  f.parent.session.header.cwd = f.directory
+  const output = path.join(f.directory, 'result.txt')
+  await writeFile(output, 'before the build')
+  await f.plan([card('build', { checks: [{ tool: 'pwsh', arguments: { command: 'mock build' } }] })])
+  await f.execute('delegation_run')
+  await f.complete(0, { stopReason: 'completed', output: [] })
+  const jobId = 'running-on-reload'
+  f.ctx.tools.execute = async () => ({ isError: false, value: { kind: 'background', jobId } })
+  const pending = await f.execute('delegation_verify', { taskId: 'build', checkIndex: 0 })
+  const data = { jobId, owner: f.parent.id, kind: 'pwsh', toolCall: { callId: pending.callId } }
+  f.ctx.jobs = { get: () => ({ ...data, status: 'running' }) }
+  await f.reload()
+  assert.equal(f.snapshot().tasks[0].checks[0].command.jobId, jobId)
+  await writeFile(output, 'changed after reload')
+  await f.emit('session/event', f.parent, { type: 'job/settled', data: { ...data, status: 'completed', detail: 'exit code: 0', producerReported: true } })
+  const result = f.snapshot().tasks[0].checks[0].result
+  assert.equal(result.status, 'interrupted')
+  assert.equal(result.passed, false)
+  assert.equal(result.exitCode, 0)
+  assert.equal(f.snapshot().nextAction.type, 'handle_failure')
+  assert.equal(await readFile(output, 'utf8'), 'changed after reload')
+})
+
+test('a background coordinator command holds its slot until the confirmed cancellation settles', async t => {
+  for (const producerReported of [true, false]) await t.test(producerReported ? 'process exited' : 'exit unconfirmed', async () => {
+    const f = await fixture()
+    f.parent.session.header.cwd = f.directory
+    await f.plan([card('a')])
+    const calls = []
+    let data, status = 'running'
+    f.ctx.jobs = {
+      get(jobId, owner) { assert.equal(jobId, data.jobId); assert.equal(owner, f.parent.id); return { ...data, status } },
+      kill(jobId, owner) { calls.push([jobId, owner]); status = 'stopping'; return 'requested' },
+    }
+    f.ctx.tools.execute = async exec => {
+      assert.equal(exec.arguments.run_in_background, true)
+      data = { jobId: 'coordinator-job', owner: f.parent.id, kind: 'pwsh', toolCall: { callId: exec.callId } }
+      return { isError: false, value: { kind: 'background', jobId: data.jobId } }
+    }
+    const args = { tool: 'pwsh', writes: ['app'], arguments: { command: 'mock build', workdir: f.directory, run_in_background: true } }
+    const pending = await f.execute('delegation_execute', args)
+    assert.equal(pending.status, 'running')
+    await assert.rejects(f.execute('delegation_execute', args), /主控命令正在执行/)
+    const stopped = await f.cancel()
+    assert.deepEqual(calls, [[data.jobId, f.parent.id]])
+    assert.equal(stopped.completion.cleanup.status, 'pending')
+    assert.equal(f.snapshot().coordinatorCommand.status, 'stopping')
+    await f.emit('session/event', f.parent, { type: 'job/settled', data: { ...data, status: producerReported ? 'killed' : 'failed', producerReported } })
+    const cleanup = producerReported ? 'completed' : 'failed'
+    assert.equal(f.snapshot().cancellation.cleanup.status, cleanup)
+    assert.equal(f.snapshot().completion.cleanup.status, cleanup)
+    assert.equal(f.snapshot().coordinatorCommand.status, producerReported ? 'cancelled' : 'stopping')
+  })
 })
 
 test('changing a verified output invalidates acceptance without restarting the worker', async () => {

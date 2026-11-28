@@ -25,6 +25,10 @@ parent.ctx = createScope(ctx, parent).ctx
 ctx.provide('systemPrompt', { tools() {}, section(section) { sections.push(section); return () => {} } })
 ctx.provide('sessions', { get: id => id === 'root' ? parent.session : childAgents.get(id)?.session })
 ctx.provide('agents', { get: id => id === 'root' ? parent : childAgents.get(id), list: () => [parent, ...childAgents.values()] })
+ctx.provide('userQuestions', { async ask({ questions, agent }) {
+  assert.equal(agent, parent)
+  return { answers: [{ id: questions[0].id, selected: ['取消当前计划'] }] }
+} })
 ctx.provide('webServer', { register(route) { routes.set(route.path, route.handler); return () => routes.delete(route.path) } })
 const llm = new LlmRuntime(ctx)
 let adapterDispatches = 0, probeMismatch = false
@@ -114,11 +118,7 @@ try {
     assert.equal(result.isError, false, `${name}: ${JSON.stringify(result)}`)
     return result.value
   }
-  const cancel = async reason => {
-    const messageId = 'cancel-fixture-' + ++sequence
-    ctx.emit('session/event', { id: 'root' }, { type: 'user/message', data: { id: messageId, source: { kind: 'user' }, content: [{ type: 'text', text: '取消当前计划' }] } })
-    return checked('delegation_cancel', { reason, messageId })
-  }
+  const cancel = reason => checked('delegation_cancel', { reason })
   ctx.emit('session/event', { id: 'root' }, { type: 'agent/inbox/spliced', data: { inserted: [{ id: 'native-request', source: { kind: 'user' }, content: [{ type: 'text', text: '验证隔离环境中的原生工具与委派流程' }] }] } })
   const unplanned = await call('delegation_status')
   assert.equal(unplanned.isError, false)

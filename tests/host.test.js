@@ -34,6 +34,7 @@ export async function host(mode) {
       register(definition) { definitions.set(definition.name, definition); return () => definitions.delete(definition.name) },
     },
     get(name) { return { sessions, sessionTitle, agents: { list: () => [], get: id => id === 'root' ? agent : undefined }, webServer: ctx.webServer,
+      userQuestions: { async ask({ questions }) { return { answers: [{ id: questions[0].id, selected: ['取消当前计划'] }] } } },
       llm: { async resolveCallConfig(route) {
         if (route.provider === 'retired') throw Object.assign(new Error('no adapter registered for provider "retired"'), { code: 'NO_ADAPTER' })
         return { config: { ...route }, modelInfo: { id: route.model } }

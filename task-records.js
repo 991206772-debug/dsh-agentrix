@@ -53,7 +53,8 @@ export function taskSummary(plan) {
     '- 恢复时间：' + time(plan.interruption.resumedAt),
     '- 接续方式：用户明确继续后沿用原计划，只恢复未完成部分；已返回报告继续验证验收，失败任务须处理原因后明确重试。')
   if (plan.cancellation) lines.push('', '## 整计划取消来源', '',
-    '- 用户消息：' + plan.cancellation.messageId, '- 取消原因：' + plan.cancellation.reason,
+    plan.cancellation.confirmationId ? '- 用户确认：' + plan.cancellation.confirmationId : '- 用户消息：' + plan.cancellation.messageId,
+    '- 取消原因：' + plan.cancellation.reason,
     '- 取消时间：' + time(plan.cancellation.at),
     ...(plan.cancellation.cleanup ? ['- 资源清理：' + ({ pending: '尚未确认完成', failed: '清理未完成', completed: '已确认完成' }[plan.cancellation.cleanup.status]),
       ...plan.cancellation.cleanup.remaining.map(item => '- 清理未完成：' + item.taskId + '（' + item.role + '）；' + (item.error || '等待确认'))] : []))
@@ -150,7 +151,9 @@ export function taskSummary(plan) {
     for (const check of task.checks) {
       lines.push('', '- 工具：' + check.tool, json(check.arguments))
       const result = check.result
-      lines.push(result ? '- 结果：' + (result.passed ? '通过' : '失败或结果不明确') +
+      const label = { running: '运行中', stopping: '正在停止', cancelled: '已取消', interrupted: '验证中断', timed_out: '执行超时' }
+      lines.push(check.command ? '- 结果：' + label[check.command.status] + (check.command.jobId ? '；作业：' + check.command.jobId : '')
+        : result ? '- 结果：' + (label[result.status] ?? (result.passed ? '通过' : '失败或结果不明确')) +
         '；证据：' + result.callId + (result.ref ? '；引用编号：' + result.ref : '') + (result.exitCode !== undefined ? '；退出码：' + result.exitCode : '') : '- 结果：尚未验证')
       if (result) lines.push('', result.summary || '（无文本输出）')
       if (result?.truncated) lines.push('- 上方仅为截断摘要；完整验证输出：' + result.outputPath)

@@ -21,19 +21,19 @@ auto 未托管普通操作无需先取得判断许可，漏记不会拦截或额
 | `delegation_models` | 与派发共用托管模型授权和解析检查；默认检查后续执行模型，可选 role: reviewer；taskId 查看启动快照，检查通过不代表服务商已响应 |
 | `delegation_decide` | 主控提供 `relation: new/continue/update/question`；新需求或方案变化时提供 `mode: direct/delegate` 和非空 `reason`（最多 500 字）。多条待关联消息须给真实 `messageId` |
 | `delegation_inspect` | `operation: list/git_status/runtime_versions`，可指定 `directory`；通过原生工具管线运行固定的只读检查。目录/Git 每次最多显示 200 项；版本检查固定查询 Node、Python、Docker，返回各项是否可用及版本，不查询容器状态 |
-| `delegation_execute` | 托管期间主控在独立范围执行前台 `pwsh/bash`：提供原生 `arguments`（含已存在的 `workdir`）和非空 `writes`。相对 writes 基于 workdir，允许创建尚不存在的子目录。不得与本计划任何任务的写入范围重叠；一次执行一条，取消会中止。结果单独报告，不作为子任务验收证据 |
+| `delegation_execute` | 托管期间主控在独立范围执行 `pwsh/bash`。提供原生 `arguments`（含已存在的 `workdir`）和非空 `writes`。相对 writes 基于 workdir，允许创建尚不存在的子目录。写入范围须独立于本计划的全部子任务。每次执行一条，后台作业结束后才释放执行位置。结果单独报告 |
 | `delegation_note` | `kind: task_plan/findings/progress` 和 `content`；保存本会话本需求的专用记录并返回路径，最多 64 KiB |
 | `delegation_plan` | 有待关联消息时 `decisionReason` 必填；从 direct 改为 delegate 用 `relation:update` 并在派发前简短说明理由。`start:true` 一次记录、建计划并派发；省略 start 或填 false 仍仅保存。子工程用 `directory` 明确工程目录 |
 | `delegation_run` | 启动已有未启动计划，或明确处理问题后继续；合并派发后无需重复调用 |
-| `delegation_wait` | 等待现有任务的报告、故障或用户新消息；原代理继续运行，不轮询模型、不消耗纠偏次数 |
+| `delegation_wait` | 等待现有任务的报告、后台作业结果、故障或用户新消息；原代理继续运行，不轮询模型、不消耗纠偏次数 |
 | `delegation_status` | 无计划也可查询当前消息；默认摘要；taskId、detail:full 返回单任务完整报告和证据；messageId、detail:full 返回本会话消息原文，不能混用任务参数 |
 | `delegation_checkpoint` | 长调查、阶段转换或阻塞时记录结论；evidence 为 1~8 个本执行者本次成功工具的 callId 字符串，不接受对象、结果说明或 jobId。可选 requestReview:true 请原主控核对；短任务直接交报告 |
 | `delegation_control` | `steer` 纠偏、`stop` 取消且必须提供原因、`retry` 有依据地重试；正常返回无需 stop |
-| `delegation_verify` | 默认一次顺序执行任务全部检查，返回逐项证据；可用 checkIndex 单项重验，保留正式验收 |
+| `delegation_verify` | 按顺序执行检查。转后台时返回 `running`，插件收到退出结果后回填原检查项，下一次批量验证从未执行的步骤继续。可用 `checkIndex` 重验单项 |
 | `delegation_report` | 当前执行者或审查者提交身份绑定的完整报告，工具确认后自动结束，主控不能代报 |
 | `delegation_audit` | 请求独立审查；reviewPolicy 为 independent 时必须审查，未指定时兼容 complex 自动审查；失败后须给出原因处理说明才重试 |
 | `delegation_review` | 逐条验收，或按问题编号、标准与实际证据返工 |
-| `delegation_cancel` | 用户明确取消整个计划时提供 reason 和真实用户消息 messageId；无原因调用不取消、不自动重试 |
+| `delegation_cancel` | 用户要求取消整个计划时提供 `reason`，工具会为当前计划弹出确认。已有用户确认时可用空参数重试清理 |
 
 插件启用时，主控的自动派单必须经 `delegation_plan/run`；直接调用旧 `subagent/subagent_fork/spawn_teammate` 会收到明确的入口说明，避免绕过角色模型和资源限制。不替换原生工具定义，不干预其他插件的人工操作；关闭插件后恢复原生派单行为。
 
@@ -96,11 +96,11 @@ delegation_verify({taskId: 'login-tests'})
 delegation_verify({taskId: 'login-tests', checkIndex: 1})
 ```
 
-批量返回 `results` 中每项的 `checkIndex/ref/passed` 与真实输出摘要，顶层只返回一份 `criteria`；任一项失败时整体 `passed:false`，但保留每项结果。`checkIndex` 从 0 开始，验收标准可直接引用返回的 `C1/C2`。主控阅读返回结果后，在 `delegation_review` 的 `findings` 中逐条写明结论，`evidence` 引用该检查当前返回的 `ref` 或 `callId`。批量运行时禁止重入或提前验收，取消后不继续后续检查。重新验证同一步骤后，旧的两种编号都不能用于验收，历史仍保留。编造编号、缺少条目、验证失败、后台命令或无退出码的 shell 结果，都不能通过验收。
+批量返回 `results` 中每项的 `checkIndex/ref/passed` 与真实输出摘要，顶层只返回一份 `criteria`；任一项失败时整体 `passed:false`，但保留每项结果。`checkIndex` 从 0 开始，验收标准可直接引用返回的 `C1/C2`。主控阅读返回结果后，在 `delegation_review` 的 `findings` 中逐条写明结论，`evidence` 引用该检查当前返回的 `ref` 或 `callId`。批量运行时禁止重入或提前验收，取消后不继续后续检查。重新验证同一步骤后，旧的两种编号都不能用于验收，历史仍保留。Shell 命令以实际退出结果取证。转后台后当前步骤显示 `running`，此时 `passed` 为 `null`。用 `delegation_wait` 等待原作业，收到结果后接续剩余步骤。已知长命令可传宿主支持的 `run_in_background: true`。
 
 多功能或完整交付时，计划应包含 `requirements: [{id, text, evidence}]`，保留原需求编号和原文；`evidence` 为 `static`（静态核对）或 `execution`（实际运行）。任务的 `requirementIds` 按 `criteria` 顺序关联，程序拒绝未覆盖、删除或改写原要求。需要精确绑定时提供 `acceptance: [{criterionId, evidence, checks}]`，`checks` 是验证步骤下标；省略则按原需求关联本任务全部检查。用户补充追加要求和编号，保持原执行者。
 
-有证据约定时，每条 finding 必须提供 `status: pass/partial/fail/unverified`，仅全部 pass 可以验收。读取成功只能作为 static 证据；execution 至少需要实际 Shell 成功结果。命令仍须包含能证明要求的断言，不能用空命令或 mock 结果代替真实业务。验证记录会保存声明 `outputs` 的内容指纹，验收及最终交付前核对；产物变化后重新验证受影响任务，不重开执行者。指纹仅覆盖声明产物，最多 512 项和 256 MiB；链接或超限会明确拒绝，未登记工程目录的旧记录会标明版本未追踪，不冒充已确认。
+有证据约定时，每条 finding 必须提供 `status: pass/partial/fail/unverified`，仅全部 pass 可以验收。读取成功只能作为 static 证据；execution 至少需要实际 Shell 成功结果。命令仍须包含能证明要求的断言，不能用空命令或 mock 结果代替真实业务。验证记录会保存声明 `outputs` 的内容指纹，验收及最终交付前核对；产物变化后重新验证受影响任务，不重开执行者。指纹仅覆盖声明产物，最多 512 项和 512 MiB；链接或超限会明确拒绝，未登记工程目录的旧记录会标明版本未追踪，不冒充已确认。
 
 新回执的 `scope: plan` 明确表示本计划。登记的原要求全部验收后 `coverage.status` 才为 `verified`；未登记完整清单则显示“当前计划已验收，完整需求待核对”，验收页、聊天、复制和导出使用同一范围。简单任务无需为此增加代理或额外流程。旧回执保留历史事实。
 
@@ -183,7 +183,9 @@ delegation_verify({taskId: 'login-tests', checkIndex: 1})
 
 主控的新直接需求或尚未分类消息发生普通错误时，不会停止已有委派；明确宿主取消仍优先。验收准备保存失败会撤销当前临时确认，存储恢复后可在原任务重试。子代理释放与宿主清理均失败时，任务记录为未确认清理，禁止替代执行；明确 stop 并说明清理原因，确认原子任务已释放后才能 retry，不反复调用失败的 dispose。
 
-整计划取消先向全部未验收执行者和审查者发出取消，再分别清理；单项清理或存储错误不会跳过其他代理。`plan.cancellation.cleanup` 单独记录 `pending/failed/completed`、尚未确认的任务及历次错误，回执和界面不会把取消请求当成全部资源已释放。处理原因后，重复 `delegation_cancel({})` 只补清理，无需新的用户取消消息；重载保留原取消来源与未完成清理，不自动恢复执行。清理未确认前不能覆盖原计划，已验收产物、评审与证据保持原样。明确重试任务后，旧取消消息不能授权再次取消。
+用户在弹窗确认后，插件停止原计划的执行者、审查者和登记的后台作业。界面和 `plan.cancellation.cleanup` 分别显示正在停止、清理失败或清理完成。处理清理错误后，`delegation_cancel({})` 可以沿用原确认重试清理。存档保留确认编号与清理结果，已生成的文件留在原目录。原计划清理完成后才能建立替代计划。
+
+重载时会核对原作业和产物指纹。退出记录缺失或产物版本无法确认时，原检查显示「验证中断」。确认原作业已结束后，可用 `delegation_verify` 指定 `checkIndex` 重验。
 
 失败的分片写入会回收本次新建文件与临时文件；后续成功保存还会清理专用分片目录内无清单引用的遗留分片。仅删除格式匹配的普通文件，不清理无关文件或目录；当前已提交清单引用的数据保留。清理权限错误可能留下待下次保存回收的文件，不影响已提交状态读取。
 
@@ -216,7 +218,7 @@ delegation_verify({taskId: 'login-tests', checkIndex: 1})
 
 客户端已更新、服务仍运行旧版时，会按完整会话编号筛选旧版响应，并提示重新加载插件；明确返回其他会话编号的响应不会显示。首次读取失败提供“重新读取”和“回到聊天”，具体原因可展开；后续刷新失败保留上次结果，并标注尚未更新。
 
-单任务故障只影响该任务及其依赖项，无关任务照常执行、排队和验收；模型路由错配仍暂停后续派发。处理真实失败原因后，主 Agent 对具体任务用 `delegation_control retry` 明确重试，仍受“每任务最多执行”和启动预算限制。宿主中断保留原计划与成果；用户明确继续后用 `delegation_run` 接续，或将真实消息用 `delegation_decide(relation:'continue')` 关联原需求后自动接续。插件先确认旧执行已释放，已返回报告继续验收，已验收任务不重复执行；不会借恢复原样重试服务错误。用户明确取消整个计划须提供原因及本会话新增真实用户消息编号，取消记录保留。
+单任务故障只影响该任务及其依赖项，无关任务照常执行、排队和验收；模型路由错配仍暂停后续派发。处理真实失败原因后，主 Agent 对具体任务用 `delegation_control retry` 明确重试，仍受“每任务最多执行”和启动预算限制。宿主中断保留原计划与成果；用户明确继续后用 `delegation_run` 接续，或将真实消息用 `delegation_decide(relation:'continue')` 关联原需求后自动接续。插件先确认旧执行已释放，已返回报告继续验收，已验收任务不重复执行；不会借恢复原样重试服务错误。用户确认整计划取消后，插件保存确认记录并清理资源。
 
 ## HTTP 接口
 

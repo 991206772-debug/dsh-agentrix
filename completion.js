@@ -11,8 +11,12 @@ export function incompleteReason(task) {
   if (task.audit?.error) return '独立审查：' + task.audit.error
   if (task.error) return task.error
   if (task.execution?.reason) return task.execution.reason
-  if (task.status === 'review') return task.checks?.some(check => check.result?.passed)
-    ? '测试已有结果，尚未验收' : '报告已返回，尚未完成主控验证与验收'
+  if (task.status === 'review') {
+    if (task.checks?.some(check => check.command)) return '验收命令仍在运行，等待宿主退出结果'
+    if (task.checks?.some(check => check.result?.status === 'interrupted')) return '验证中断，尚待重验'
+    return task.checks?.some(check => check.result?.passed)
+      ? '测试已有结果，尚未验收' : '报告已返回，尚未完成主控验证与验收'
+  }
   return task.status === 'cancelled' ? '主控主动停止，尚未完成验收' : '任务尚未完成验收'
 }
 

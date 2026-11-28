@@ -1,9 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, open, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { evidenceKind, assertCriterionEvidence, snapshotArtifacts, assertArtifactsCurrent } from '../verification.js'
+import { evidenceKind, assertCriterionEvidence, foregroundOutcome, snapshotArtifacts, assertArtifactsCurrent } from '../verification.js'
 
 async function directory(t) {
   const cwd = await mkdtemp(path.join(os.tmpdir(), 'dsh-verification-'))
@@ -15,6 +15,12 @@ test('only real shell tools provide execution evidence', () => {
   for (const tool of ['read', 'grep', 'glob']) assert.equal(evidenceKind(tool), 'static')
   for (const tool of ['pwsh', 'bash']) assert.equal(evidenceKind(tool), 'execution')
   assert.throws(() => evidenceKind('custom-runtime'), /未知验证工具/)
+})
+
+test('a real foreground timeout has its own verification status', () => {
+  assert.deepEqual(foregroundOutcome({ isError: true, value: { timedOut: true, exitCode: null } }), { status: 'timed_out', exitCode: null })
+  assert.deepEqual(foregroundOutcome({ isError: false, value: { exitCode: 3 } }), { status: 'failed', exitCode: 3 })
+  assert.deepEqual(foregroundOutcome({ isError: false, value: { output: 'exit code: 0' } }), { status: 'interrupted', exitCode: null })
 })
 
 test('criterion evidence respects status, bound checks, type and current attempt', () => {
@@ -80,6 +86,19 @@ test('declared directories have an explicit enumeration limit instead of silent 
   await mkdir(output)
   await Promise.all(Array.from({ length: 512 }, (_, index) => writeFile(path.join(output, index + '.txt'), 'x')))
   await assert.rejects(snapshotArtifacts(['delivery'], cwd), /超过 512/)
+})
+
+test('a deployment WAR larger than 256 MiB still gets a content fingerprint', async t => {
+  const cwd = await directory(t), outputs = ['app.war']
+  const file = await open(path.join(cwd, outputs[0]), 'w+')
+  try {
+    const bytes = 289 * 1024 * 1024
+    await file.truncate(bytes)
+    const before = await snapshotArtifacts(outputs, cwd)
+    assert.equal(before.bytes, bytes)
+    await file.write(Buffer.from([1]), 0, 1, bytes - 1)
+    assert.notEqual((await snapshotArtifacts(outputs, cwd)).digest, before.digest)
+  } finally { await file.close() }
 })
 
 test('symbolic output roots are rejected instead of following files outside the declared tree', async t => {

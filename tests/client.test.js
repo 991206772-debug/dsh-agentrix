@@ -51,6 +51,35 @@ const flatten = node => !node ? '' : typeof node !== 'object' ? String(node)
   : typeof node.type === 'function' ? flatten(node.type(node.props))
   : node.children.flat(Infinity).map(flatten).join(' ')
 
+test('a cancellation popup answers the native question with one click in its own session', async () => {
+  const f = await sidebarFixture()
+  const sent = [], id = 'dsh-delegation-first:cancel:example'
+  const question = { id, header: '取消计划', question: '要取消「构建验收」吗？', detail: '已生成的文件会保留。',
+    options: [{ label: '继续当前计划' }, { label: '取消当前计划' }] }
+  const pendingInteraction = {
+    kind: 'question', key: 'question:popup', sessionId: 'current', dismissal: 'cancel', questions: [question],
+    subscribe: () => () => {}, getSnapshot: () => ({ channel: 'waterfall' }),
+    async answer(answer) { sent.push(structuredClone(answer)) },
+    async dismiss() { sent.push('dismissed') },
+  }
+  try {
+    assert.equal(f.composer('other', pendingInteraction), null)
+    assert.equal(f.composer('current', { ...pendingInteraction, questions: [{ ...question, id: 'ordinary-question' }] }), null)
+    for (const label of ['继续当前计划', '取消当前计划']) {
+      const popup = f.composer('current', pendingInteraction)
+      assert.equal(popup.type, 'dialog')
+      const button = popup.children.find(node => node?.type === 'footer').children.find(node => flatten(node) === label)
+      assert.ok(button)
+      await button.props.onClick()
+      assert.deepEqual(sent.at(-1), { answers: [{ id, selected: [label] }] })
+    }
+    const popup = f.composer('current', pendingInteraction)
+    await popup.props.onCancel({ preventDefault() {} })
+    assert.equal(sent.at(-1), 'dismissed')
+    assert.equal(sent.length, 3)
+  } finally { f.close() }
+})
+
 test('acceptance task labels distinguish pending review, errors, cancellation and capacity waiting', async () => {
   const request = { messageId: 'acceptance-labels', text: '核对独立审查与执行状态' }
   const plan = { sessionId: 'session-current', source: request, status: 'running', tasks: [
@@ -2112,6 +2141,13 @@ async function sidebarFixture(initialCatalog = { status: 'ready', value: { group
     reminderText: () => reminder().filter(node => node.props?.role === 'alert').map(textOf).join(' '),
     clickReminder(label) { const button = reminder().find(node => node.type === 'button' && textOf(node) === label); assert.ok(button, label); button.props.onClick() },
     selectedPanel: () => selectedPanel,
+    composer(sessionId, pendingInteraction) {
+      const entry = entries.get('conversation.composer')
+      const matched = entry?.options.select({ sessionId, pendingInteraction })
+      if (!matched) return null
+      const popup = entry.render({ matched, t: ctx.locale.bind() })
+      return popup.type(popup.props)
+    },
     view: (sessionId, openView) => entries.get('conversation.view')?.render({ sessionId, openView }),
     action: (sessionId, messageId = 'assistant-current') => entries.get('conversation.chat.assistant-actions')?.render({ sessionId, messageId }),
     mountView(sessionId, openView = () => {}) {

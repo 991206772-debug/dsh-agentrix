@@ -6,7 +6,7 @@ auto 未托管的读取、修改和命令不因漏记判断被禁止；记录真
 
 ## 规划
 
-工具结果的 `nextAction` 会说明当前可做什么。等待时先向用户说明已启动的工作，再调用 `delegation_wait` 或结束当前回复，由事件通知继续；不要用 status、重复 run 或原生 wait_agent 维持流程。等待会在首项可处理报告、故障或用户新消息到达时结束，其他原代理继续工作。验收后下一阶段自动启动，无需再次 run。
+工具结果的 `nextAction` 会说明当前可做什么。等待时先向用户说明已启动的工作，再调用 `delegation_wait` 或结束当前回复，由事件通知继续；不要用 status、重复 run 或原生 wait_agent 维持流程。等待会在首项可处理报告、后台作业结果、故障或用户新消息到达时结束，其他原代理继续工作。验收后下一阶段自动启动，无需再次 run。
 
 主控验证返回标准对照 C1、C2 和证据 ref。验收 findings 中使用 criterionId、finding、evidence，例如 {"criterionId":"C1","finding":"已实际读取并核对结果为31","evidence":["验证结果返回的ref"]}。只复制实际返回的编号，示例不是有效证据。主控必须自己判断是否达标；插件不代填通过。重新验证会生成新 ref，返工后旧证据不能混用。旧数字 criterion（从0开始）和原始 callId 继续兼容。
 
@@ -55,7 +55,7 @@ delegation_control({taskId:'task-a', action:'steer', message:'说明偏离了哪
 
 托管执行期间不能用 `team_task_create/update` 另建或勾选同名任务，也不使用原生派单及 `wait_agent`。只读团队看板和 `list_agents` 仅用于观察，不是交付依据。操作失败后读取 `coordinationIssue` 的原因和下一步，继续原计划；不能把工具被拒或失败写成已交付，也不要因此取消、另开代理或要求用户额外审批。
 
-不要边派边做同一项实现，不要反复询问“好了吗”。`stop` 只表示取消，必须提供 `reason`；不能用于成功收尾。整计划 `delegation_cancel` 必须提供 `reason` 和本会话新增真实用户消息的 `messageId`；模型自行推断的故障不能代替用户取消。无原因 cancel 不取消、不自动重开任务。已返回任务由插件自动释放，无需再 stop。处理真实失败后才用 `retry`，并写明已处理哪个问题。
+不要边派边做同一项实现，不要反复询问“好了吗”。`stop` 只表示取消，必须提供 `reason`；不能用于成功收尾。用户要求取消整计划时，传 `delegation_cancel({reason})` 让工具发出原生确认。`messageId` 可关联触发取消的消息，授权以弹窗的选择为准。已返回任务由插件自动释放，无需再 stop。处理真实失败后才用 `retry`，并写明已处理哪个问题。
 
 执行中收到用户补充时，等待钩子让原主控恢复处理，已有子代理继续工作。先向用户说明理解及影响，再按 `delegation_status` 摘要中的 `inputs` 处理：影响当前执行的要求用 `delegation_control({taskId,action:'steer',inputIds,additionalCriteria,message})` 同步给对应的原代理，并登记新增验收标准；不要盲目广播给所有任务。进度询问等不改变交付的消息，用 `delegation_control({action:'acknowledge',inputIds,message})` 记录答复，无需 taskId。结果已返回时先核对，确需新增实现则用 `delegation_review({taskId,verdict:'rework',inputIds,additionalCriteria,feedback})`，不必捏造原功能缺陷；仍受现有执行次数限制。未处理补充前不能验收，撤回的消息不阻止验收。
 
@@ -76,7 +76,7 @@ delegation_control({taskId:'task-a', action:'steer', message:'说明偏离了哪
 只拆有独立产出、判断或并行价值的工作，同类工作合批，共用可追溯的事实依据。验收标准限用户要求及必要验证，不自加问题数量、篇幅或格式门槛。已有结果由主控整合，只有汇总本身有独立工作量时再派任务；达标即交付，不因可选建议继续返工。
 
 - 文件与结果必须能读到；仅复述子 Agent 的报告不算核对。
-- shell 验证必须前台完成并返回退出码 0；后台任务、报错或无退出码都不算通过。
+- Shell 验证以实际退出码为准。转后台后用 `delegation_wait` 等待原作业退出。收到成功结果后继续剩余检查，无需重新构建。
 - 验证全部通过后，为每条 `criteria` 提交一项 finding，含标准编号、主控结论和本次实际证据 `callId`。
 - 只引用当前任务本次执行的当前检查结果；同一步骤重新验证后，旧的 ref 和 callId 都不能用于验收，历史记录仍保留。
 - 默认摘要保留 execution.status 和 concerns。DONE_WITH_CONCERNS 验收必须提供 concernsResolution，说明如何处理疑点。

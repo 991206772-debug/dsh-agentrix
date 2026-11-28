@@ -45,6 +45,8 @@ window.__ModuleLoader__.load({
       subtitle: '设置自动委派的模式、子任务模型和资源上限。',
       'badge.on': '已启用',
       'badge.off': '已关闭',
+      'cancel.close': '关闭确认弹窗',
+      'cancel.sendFailed': '操作未提交，请重试。',
       'config.title': '配置',
       'config.subtitle': '改完点保存立即生效，不需要重启 Harness。',
       'mode.label': '模式',
@@ -114,6 +116,8 @@ window.__ModuleLoader__.load({
       subtitle: 'Configure automatic delegation, worker models, and execution limits.',
       'badge.on': 'On',
       'badge.off': 'Off',
+      'cancel.close': 'Close confirmation',
+      'cancel.sendFailed': 'Could not submit the action. Try again.',
       'config.title': 'Configuration',
       'config.subtitle': 'Saved changes apply immediately; no Harness restart needed.',
       'mode.label': 'Mode',
@@ -772,6 +776,7 @@ window.__ModuleLoader__.load({
       'coordination.incomplete': '尚未完成', 'coordination.coordinator': '主控操作未执行', 'coordination.worker': '协作操作未执行',
       'coordination.active': '原生优先执行策略已生效（v7）', 'coordination.pending': '协作执行策略等待加载', 'runtime.build': '运行逻辑标识',
       'completion.cleanupPending': '取消已请求，资源清理未完成', 'completion.cleanupNext': '取消已记录。处理清理错误后，让主控重试取消清理；无需新增取消消息，不会启动新代理。',
+      'completion.cleanupStopping': '正在停止', 'completion.cleanupWaiting': '已确认取消，正在等待后台命令和执行者停止。',
       'plans.notificationFailed': '结果已保存，通知主控失败：{error}。可查看报告并继续验证，无需重跑子任务。',
       'plans.outputTruncated': '验证摘要已截断，完整结果已保存', 'plans.outputPath': '完整验证结果', 'plans.concerns': '执行疑点（验收前需处理）',
     })
@@ -817,6 +822,7 @@ window.__ModuleLoader__.load({
       'coordination.incomplete': 'Not completed', 'coordination.coordinator': 'Coordinator operation did not succeed', 'coordination.worker': 'Coordination operation did not succeed',
       'coordination.active': 'Native-first execution policy active (v7)', 'coordination.pending': 'Coordination policy awaiting reload', 'runtime.build': 'Loaded runtime identity',
       'completion.cleanupPending': 'Cancellation requested; resource cleanup incomplete', 'completion.cleanupNext': 'Cancellation is recorded. Resolve the cleanup error and retry cancellation cleanup; no new cancellation message or agent is needed.',
+      'completion.cleanupStopping': 'Stopping', 'completion.cleanupWaiting': 'Cancellation is confirmed. Waiting for background commands and workers to stop.',
       'plans.notificationFailed': 'Result saved; coordinator notification failed: {error}. Read the report and continue verification without rerunning the task.',
       'plans.outputTruncated': 'Verification preview truncated; full output saved', 'plans.outputPath': 'Full verification output', 'plans.concerns': 'Worker concerns (resolve before acceptance)',
     })
@@ -1449,7 +1455,7 @@ window.__ModuleLoader__.load({
     }
 
     function completionLabel(t, receipt) {
-      if (receipt.cleanup && receipt.cleanup.status !== 'completed') return t('completion.cleanupPending')
+      if (receipt.cleanup && receipt.cleanup.status !== 'completed') return t(receipt.cleanup.status === 'pending' ? 'completion.cleanupStopping' : 'completion.cleanupPending')
       if (planCoveragePending(receipt)) return t('completion.planCompleted')
       const stopped = receipt.outcome === 'partial' && receipt.remaining.length > 0 && receipt.remaining.every(task => task.status === 'cancelled')
       return t('completion.' + (stopped ? 'partialStopped' : receipt.outcome))
@@ -1626,6 +1632,12 @@ window.__ModuleLoader__.load({
       return { key, tone, label: t('acc.taskStatus.' + (dependency ? 'dependency' : key)) }
     }
 
+    function checkState(check, result = check?.result) {
+      return check?.command?.status ?? result?.status ?? (result ? result.passed ? 'passed' : 'failed' : 'wait')
+    }
+    const checkTone = state => state === 'passed' ? 'ok' : ['failed', 'timed_out'].includes(state) ? 'bad'
+      : ['running', 'stopping'].includes(state) ? 'run' : 'wait'
+
     /** "Acceptance criteria → actual verification → result" rows for one task. */
     function acceptanceTaskRows(t, task, plan) {
       const criteria = task.criteria ?? [], checks = task.checks ?? [], findings = task.review?.findings ?? []
@@ -1649,23 +1661,28 @@ window.__ModuleLoader__.load({
           const current = check => check?.result && (!Number.isInteger(check.result.attempt) || check.result.attempt === task.attempts) ? check.result : null
           const verification = bound.map(check => {
             const result = current(check)
-            return (check?.tool || t('acc.verify.tool')) + ' · ' + t(!result ? 'acc.verify.waiting' : result.passed ? 'acc.verify.checkSucceeded' : 'acc.verify.checkFailed')
+            const state = checkState(check, result)
+            const label = { wait: 'acc.verify.waiting', passed: 'acc.verify.checkSucceeded', failed: 'acc.verify.checkFailed' }[state] ?? 'acc.result.' + state
+            return (check?.tool || t('acc.verify.tool')) + ' · ' + t(label)
               + (time(result?.at) ? ' · ' + time(result.at) : '') + (result?.summary ? ' · ' + result.summary : '')
           }).join('；') || t('acc.verify.noCheck')
-          const failed = bound.some(check => current(check)?.passed === false) || finding?.status === 'fail'
+          const states = bound.map(check => checkState(check, current(check)))
+          const active = states.find(state => ['running', 'stopping'].includes(state))
+          const problem = states.find(state => ['timed_out', 'interrupted', 'cancelled', 'failed'].includes(state))
           const passed = finding?.status === 'pass' && bound.length > 0 && bound.every(check => current(check)?.passed === true)
-          const partial = !failed && !passed && finding?.status === 'partial'
           const name = criterionId + ' · ' + (task.requirementIds?.[index] ? task.requirementIds[index] + ' · ' : '') + String(criterion).replace(/^C\d+\s+/, '')
-          return { name, verification, result: t(failed ? 'acc.result.failed' : passed ? 'acc.result.passed' : partial ? 'coverage.partial' : 'acc.result.awaitingAcceptance'),
-            cls: failed ? 'bad' : passed ? 'ok' : 'wait' }
+          const verdict = active ?? problem ?? (finding?.status === 'fail' ? 'failed' : passed ? 'passed' : null)
+          return { name, verification, result: t(verdict ? 'acc.result.' + verdict : finding?.status === 'partial' ? 'coverage.partial' : 'acc.result.awaitingAcceptance'),
+            cls: checkTone(verdict) }
         }
         const check = checks[index]
         let verification, result, cls
-        if (check?.result) {
-          verification = (check.tool || t('acc.verify.tool')) + (time(check.result.at) ? ' · ' + time(check.result.at) : '')
-            + (check.result.summary ? ' · ' + check.result.summary : '')
-          result = t(check.result.passed ? 'acc.result.passed' : 'acc.result.failed')
-          cls = check.result.passed ? 'ok' : 'bad'
+        if (check?.result || check?.command) {
+          verification = (check.tool || t('acc.verify.tool')) + (time(check.result?.at) ? ' · ' + time(check.result.at) : '')
+            + (check.result?.summary ? ' · ' + check.result.summary : '')
+          const state = checkState(check)
+          result = t('acc.result.' + state)
+          cls = checkTone(state)
         } else if (finding) {
           verification = t('acc.verify.review') + (finding.evidence?.length ? ' · ' + finding.evidence.join('、') : '')
           result = t('acc.result.passed'); cls = 'ok'
@@ -1883,7 +1900,8 @@ window.__ModuleLoader__.load({
       const cleanupItems = pending ? h('ul', { 'data-cleanup': cleanup.status }, ...(cleanup.remaining ?? []).map(item => h('li', {
         key: item.childId || item.taskId + item.role }, item.taskId + ' · ' + item.role + '：' + (item.error || t('completion.cleanupPending'))))) : null
       if (!receipt && pending) return h('section', { className: 'ddf-receipt', role: 'alert' }, h('style', null, RECEIPT_STYLES),
-        h('strong', null, t('completion.cleanupPending')), h('p', null, t('completion.cleanupNext')), cleanupItems)
+        h('strong', null, t(cleanup.status === 'pending' ? 'completion.cleanupStopping' : 'completion.cleanupPending')),
+        h('p', null, t(cleanup.status === 'pending' ? 'completion.cleanupWaiting' : 'completion.cleanupNext')), cleanupItems)
       if (!receipt) return null
       const service = serviceProblem(plan)
       return h('section', { className: 'ddf-receipt', 'data-outcome': planCoveragePending(receipt) ? 'plan_completed' : receipt.outcome, role: 'status' },
@@ -2784,10 +2802,11 @@ window.__ModuleLoader__.load({
           h('ol', null, ...(task.criteria ?? []).map((criterion, i) => h('li', { key: i }, criterion))),
           h('strong', null, t('plans.checks')),
           ...(task.checks ?? []).map((check, i) => h('div', { key: i },
-            h('div', null, check.tool + ' · ' + (check.result ? t(check.result.passed ? 'plans.passed' : 'plans.failed') : t('plans.unverified'))),
+            h('div', null, check.tool + ' · ' + t('acc.result.' + checkState(check))),
             check.result?.truncated ? h('p', { className: 'ddf-warn' }, t('plans.outputTruncated')) : null,
             h('details', null, h('summary', null, t('plans.technical')),
               h('pre', null, JSON.stringify(check.arguments, null, 2)),
+              check.command?.jobId ? h('code', null, check.command.jobId) : null,
               check.result ? h('pre', null, check.result.callId + '\n' + check.result.summary) : null,
               check.result?.outputPath ? h('p', null, t('plans.outputPath') + '：', h('code', null, check.result.outputPath)) : null))),
           task.review ? h('div', null, h('strong', null, t('plans.review')),
@@ -3284,6 +3303,7 @@ window.__ModuleLoader__.load({
       'acc.result.passed': '✓ 通过', 'acc.result.failed': '✕ 未通过', 'acc.result.wait': '待验证',
       'acc.result.awaitingAcceptance': '待验收', 'acc.verify.checkSucceeded': '检查成功', 'acc.verify.checkFailed': '检查失败',
       'acc.result.running': '进行中', 'acc.result.pending': '未开始', 'acc.result.stopped': '已停止',
+      'acc.result.stopping': '正在停止', 'acc.result.cancelled': '已取消', 'acc.result.interrupted': '验证中断', 'acc.result.timed_out': '执行超时',
       'acc.verify.waiting': '等待主控实际验证', 'acc.verify.running': '执行中，尚未提交报告',
       'acc.verify.waitingDependency': '等待前置任务：{tasks}', 'acc.verify.stopped': '未执行：{reason}',
       'acc.verify.noCheck': '尚未记录实际验证', 'acc.verify.review': '主控验收记录', 'acc.verify.accepted': '主控已逐条验证并验收',
@@ -3372,6 +3392,7 @@ window.__ModuleLoader__.load({
       'acc.result.passed': '✓ Passed', 'acc.result.failed': '✕ Failed', 'acc.result.wait': 'Awaiting verification',
       'acc.result.awaitingAcceptance': 'Awaiting acceptance', 'acc.verify.checkSucceeded': 'Check succeeded', 'acc.verify.checkFailed': 'Check failed',
       'acc.result.running': 'In progress', 'acc.result.pending': 'Not started', 'acc.result.stopped': 'Stopped',
+      'acc.result.stopping': 'Stopping', 'acc.result.cancelled': 'Cancelled', 'acc.result.interrupted': 'Verification interrupted', 'acc.result.timed_out': 'Execution timed out',
       'acc.verify.waiting': 'Awaiting actual coordinator verification', 'acc.verify.running': 'Running; report not submitted',
       'acc.verify.waitingDependency': 'Waiting for prerequisite: {tasks}', 'acc.verify.stopped': 'Not executed: {reason}',
       'acc.verify.noCheck': 'No actual verification recorded', 'acc.verify.review': 'Coordinator acceptance record',
@@ -3432,9 +3453,12 @@ window.__ModuleLoader__.load({
           if (target.error || target.issue?.message) add(prefix + 'issue', id, 'issue', taskServiceIssue(t, target)?.message || target.error || target.issue?.message, target.finishedAt, task.id)
           if (supervision?.pending) add(prefix + 'supervision', id, 'issue', supervision.pending.reason, supervision.pending.at, task.id)
         }
-        for (const [index, check] of (task.checks ?? []).entries()) if (check.result) add('verify:' + task.id + ':' + (check.result.callId || index), 'coordinator', 'verification',
-          (task.title || task.id) + ' · ' + check.tool + ' · ' + t(check.result.passed ? 'focus.passed' : 'focus.failed') + (check.result.summary ? ' · ' + check.result.summary : ''),
-          check.result.at, task.id)
+        for (const [index, check] of (task.checks ?? []).entries()) if (check.result) {
+          const state = checkState(check), label = { passed: 'focus.passed', failed: 'focus.failed' }[state] ?? 'acc.result.' + state
+          add('verify:' + task.id + ':' + (check.result.callId || index), 'coordinator', 'verification',
+            (task.title || task.id) + ' · ' + check.tool + ' · ' + t(label) + (check.result.summary ? ' · ' + check.result.summary : ''),
+            check.result.at, task.id)
+        }
         if (task.review) add('review:' + task.id + ':' + task.attempts, 'coordinator', 'review', (task.title || task.id) + ' · ' + t('status.' + task.status), task.review.at, task.id)
         if (task.status === 'queued') add('waiting:' + task.id, 'worker:' + task.id, 'waiting',
           (task.dependsOn ?? []).some(id => plan.tasks.some(item => item.id === id && item.status !== 'accepted')) ? t('accordion.dependency') : plan.dispatchWait?.message || t('view.actualQueued'), null, task.id)
@@ -4108,6 +4132,60 @@ window.__ModuleLoader__.load({
           config?.file ? h('span', { className: 'ddf-file', title: config.file }, t('file.label') + '：' + config.file) : null))
     }
 
+    const CANCEL_DIALOG_STYLES = `
+.ddf-cancel-dialog { box-sizing:border-box; width:min(440px,calc(100vw - 32px)); padding:20px; border:1px solid var(--dsw-alias-border-l1,#d0d3d8); border-radius:12px; background:var(--dsw-alias-bg-layer-1,#fff); color:var(--dsw-alias-label-primary,#1f2329); font:14px/1.6 system-ui,"Microsoft YaHei",sans-serif; }
+.ddf-cancel-dialog::backdrop { background:#0006; }
+.ddf-cancel-dialog header,.ddf-cancel-dialog footer { display:flex; align-items:center; gap:8px; }
+.ddf-cancel-dialog header { justify-content:space-between; }
+.ddf-cancel-dialog footer { justify-content:flex-end; flex-wrap:wrap; margin-top:20px; }
+.ddf-cancel-dialog h2 { margin:0; font-size:18px; }
+.ddf-cancel-dialog p { margin:8px 0; overflow-wrap:anywhere; }
+.ddf-cancel-dialog button { border:1px solid var(--dsw-alias-border-l1,#d0d3d8); border-radius:7px; padding:6px 12px; background:transparent; color:inherit; font:inherit; cursor:pointer; }
+.ddf-cancel-dialog button[data-close] { padding:0 8px; border-color:transparent; font-size:21px; }
+.ddf-cancel-dialog button[data-danger] { border-color:transparent; background:var(--dsw-alias-state-danger-primary,#b42318); color:#fff; }
+.ddf-cancel-dialog button:disabled { opacity:.55; cursor:default; }
+`
+
+    function selectCancellation({ sessionId, pendingInteraction: pending }) {
+      const question = pending?.questions?.[0]
+      return pending?.kind === 'question' && pending.sessionId === sessionId && pending.dismissal === 'cancel' &&
+        pending.questions?.length === 1 && question.id.startsWith(`${NS}:cancel:`) && question.options?.length === 2 &&
+        typeof pending.getSnapshot === 'function' ? pending : null
+    }
+
+    function CancelPlanDialog({ pending, t }) {
+      const [question] = pending.questions
+      const [keep, cancel] = question.options
+      const dialog = useRef(null), sending = useRef(false)
+      const [failed, setFailed] = useState(false)
+      const { channel } = useSyncExternalStore(pending.subscribe, pending.getSnapshot)
+      useEffect(() => {
+        const node = dialog.current
+        node.showModal()
+        return () => node.close()
+      }, [])
+      const settle = label => {
+        if (sending.current || pending.getSnapshot().channel !== 'waterfall') return
+        sending.current = true
+        setFailed(false)
+        const response = label === undefined ? pending.dismiss() : pending.answer({ answers: [{ id: question.id, selected: [label] }] })
+        return response.catch(() => { sending.current = false; setFailed(true) })
+      }
+      const disabled = channel !== 'waterfall'
+      const titleId = `${question.id}-title`, detailId = `${question.id}-detail`
+      return h('dialog', { className: 'ddf-cancel-dialog', ref: dialog, role: 'alertdialog', 'aria-labelledby': titleId,
+        'aria-describedby': detailId, 'data-question-key': pending.key,
+        onCancel: event => { event.preventDefault(); return settle() } },
+      h('style', null, CANCEL_DIALOG_STYLES),
+      h('header', null, h('h2', { id: titleId }, question.header), h('button', { type: 'button', 'data-close': true,
+        'aria-label': t('cancel.close'), disabled, onClick: () => settle() }, '×')),
+      h('div', { id: detailId }, h('p', null, question.question), h('p', null, question.detail)),
+      failed ? h('p', { role: 'alert' }, t('cancel.sendFailed')) : null,
+      h('footer', null,
+        h('button', { type: 'button', disabled, autoFocus: true, onClick: () => settle(keep.label) }, keep.label),
+        h('button', { type: 'button', disabled, 'data-danger': true, onClick: () => settle(cancel.label) }, cancel.label)))
+    }
+
     // -----------------------------------------------------------------------
     // Module
     // -----------------------------------------------------------------------
@@ -4184,6 +4262,10 @@ window.__ModuleLoader__.load({
         }, ownerProps => h(ChatProgressDock, {
           t: ownerProps?.t ?? t, sessionId: ownerProps?.sessionId, session: ownerProps?.session, progress,
         })))
+
+        ctx.slots.inject('conversation.composer', () => ctx.slots.register({
+          name: 'conversation.composer', priority: -1, select: selectCancellation, locale: NS,
+        }, ({ matched, t }) => h(CancelPlanDialog, { key: matched.key, pending: matched, t })))
 
         ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
           name: 'conversation.chat.turnTail', id: `${PANEL_ID}-issues`, order: 25, locale: NS,
