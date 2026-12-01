@@ -343,7 +343,8 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
   const interrupting = new Map()
   const modelPolicies = new WeakMap()
   const noteRequests = new Map(), noteWrites = new Map()
-  const stagedResults = new Map(), pendingTransports = new Map(), committing = new Set()
+  const stagedResults = new Map(), pendingTransports = new Map(), committing = new Map()
+  const deliveryWrites = new WeakMap()
   const waitingParents = new Map()
   const verifyingTasks = new WeakSet()
   const acceptanceChecks = new WeakSet()
@@ -477,6 +478,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     if (!plan.completion) return
     const previous = plan.completion
     plan.completion = null
+    if (plan.delivery?.receiptId === previous.id && plan.delivery.status !== 'delivered') delete plan.delivery
     remember(plan, 'plan.completion_invalidated', '任务继续处理，当前回执已失效；旧回执保留在历史中', undefined, { completion: previous })
   }
   function finishPlan(plan, reason) {
@@ -560,6 +562,12 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
   async function publishDelivery(plan, agent, signal) {
     const delivery = plan.delivery
     if (!delivery || delivery.receiptId !== plan.completion?.id || delivery.status === 'delivered' || signal?.aborted) return
+    if (deliveryWrites.has(plan)) return deliveryWrites.get(plan)
+    const write = writeDelivery(plan, agent, signal, delivery)
+    deliveryWrites.set(plan, write)
+    try { await write } finally { deliveryWrites.delete(plan) }
+  }
+  async function writeDelivery(plan, agent, signal, delivery) {
     try {
       const events = agent.session.snapshotEvents?.() ?? []
       const existing = events.find(event => (event.type === 'deliverables/presented' && event.data?.messageId === delivery.messageId &&
@@ -567,6 +575,8 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
         event.data.message.source?.kind === 'delegation-delivery'))
       let event = existing
       if (!event) {
+        if (!await checkAcceptedArtifacts(plan, plan.cwd ?? agent.session.header?.cwd)) return
+        if (signal?.aborted || plan.delivery !== delivery || plan.completion?.id !== delivery.receiptId) return
         const call = events.findLast(event => event.type === 'tool/call' && event.data?.turn === delivery.turn && event.data.name === 'delegation_review' &&
           (!delivery.callId || event.data.callId === delivery.callId))
         if (!Number.isSafeInteger(delivery.turn) || delivery.turn < 1 || !call?.data.callId) throw new Error('交付所属回合或实际验收调用未记录，保留验收结果，不能伪造原生交付来源')
@@ -934,7 +944,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
   disposers.push(ctx.on('agent/turn-stopping', async ({ agent, signal }) => {
     await ready
     if (closed || getConfig().enabled === false || signal?.aborted) { truncatedOutputs.delete(agent.id); return }
-    if (committing.size) await Promise.all(committing)
+    if (committing.size) await Promise.all(committing.keys())
     const expected = expectedRoutes.get(agent.id)
     if (expected && expected.task.protocolVersion >= 2) {
       const { plan, task, handle } = expected
@@ -956,7 +966,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     }
     const plan = plans.get(agent.id)
     // tools/result is an unawaited observer; finish its storage commit before publishing.
-    if (plan && committing.size) await Promise.all(committing)
+    if (plan && committing.size) await Promise.all(committing.keys())
     if (plan?.delivery) await publishDelivery(plan, agent, signal)
     if (!plan || !(plan.protocolVersion >= 2) || !isCurrentPlan(plan) || plan.wakeSuppressed || plan.cancelled && plan.completion) { truncatedOutputs.delete(agent.id); return }
     if (pendingMessages(agent.id).length && await recoverDecision(agent.id)) {
@@ -998,7 +1008,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       try { await (success ? transaction.commit() : transaction.rollback()) }
       catch (error) { storageError = messageOf(error); throw error }
     })()
-    committing.add(operation)
+    committing.set(operation, transaction)
     if (transaction.handle) transaction.handle.reportCommit = operation
     operation.finally(() => committing.delete(operation)).catch(() => {})
     return operation
@@ -1016,6 +1026,10 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     }
     return Promise.all(transactions.map(transaction => commitToolResult(transaction, !result.isError)))
   }, { global: true }))
+  function acceptanceCommits(sessionId) {
+    const pending = [...committing].filter(([, transaction]) => transaction.acceptanceSessionId === sessionId)
+    if (pending.length) return Promise.allSettled(pending.map(([operation]) => operation))
+  }
   const snapshotPlan = (plan, persist = false) => {
     const budget = activationBudget(plan, getConfig().maxActivations)
     const copy = clone(plan)
@@ -1138,8 +1152,8 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     const plan = plans.get(agent.id)
     if (name === 'delegation_wait') return !plan || !isCurrentPlan(plan) || Boolean(plan.completion)
     if (plan && isCurrentPlan(plan) && !plan.completion) {
-      if (name === 'delegation_verify') return !plan.tasks.some(task => task.status === 'review' && !task.pendingAcceptance)
-      if (name === 'delegation_review') return !plan.tasks.some(task => task.status === 'review' && !task.pendingAcceptance && task.checks.some(check => check.result))
+      if (name === 'delegation_verify') return !plan.tasks.some(task => task.status === 'review')
+      if (name === 'delegation_review') return !plan.tasks.some(task => task.status === 'review' && task.checks.some(check => check.result))
     }
     return EXECUTOR_TOOLS.has(name) || Boolean(coordinationContext(agent.id) && conflictingTool(name))
   }
@@ -2506,8 +2520,9 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
         (task.acceptance ? '每项填写 status:pass/partial/fail/unverified，只有全部 pass 且绑定检查通过才可 accept。' : '') }
     } finally { delete check.verifying }
   }
-  async function checkAcceptedArtifacts(plan, current, cwd) {
-    if (!plan.tasks.every(task => task === current || task.status === 'accepted' || task.pendingAcceptance)) return
+  async function checkAcceptedArtifacts(plan, cwd, current) {
+    if (current && !plan.tasks.every(task => task === current || task.status === 'accepted' || task.pendingAcceptance)) return true
+    const stale = []
     for (const task of plan.tasks.filter(task => task !== current && task.status === 'accepted')) {
       try { await assertArtifactsCurrent(task, cwd) }
       catch (error) {
@@ -2518,10 +2533,13 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
         if (audit) queueAudit(task)
         invalidateCompletion(plan)
         remember(plan, 'task.evidence_stale', '已验收任务的产物变化，保留原报告并重新验证：' + messageOf(error), task)
-        await save(); await pump()
-        throw new Error(`先前任务 ${task.id} 的验收证据已失效；保留原执行结果，使用 delegation_verify 重新验证，无需重开执行者。`)
+        stale.push(task.id)
       }
     }
+    if (!stale.length) return true
+    await save(); await pump()
+    if (current) throw new Error(`先前任务 ${stale.join('、')} 的验收证据已失效；保留原执行结果，使用 delegation_verify 重新验证，无需重开执行者。`)
+    return false
   }
   async function review(args, exec) {
     const { plan, parent } = ownPlan(exec), task = taskOf(plan, args.taskId)
@@ -2596,9 +2614,10 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
         issue.status = 'addressed'; issue.resolutionEvidence = clone(resolution.evidence); issue.reviewedAttempt = task.attempts
       } }
       acceptanceChecks.add(task)
+      const cwd = plan.cwd ?? parent.session?.header?.cwd
       try {
-        await assertArtifactsCurrent(task, plan.cwd ?? parent.session?.header?.cwd)
-        await checkAcceptedArtifacts(plan, task, plan.cwd ?? parent.session?.header?.cwd)
+        await assertArtifactsCurrent(task, cwd)
+        await checkAcceptedArtifacts(plan, cwd, task)
       }
       finally { acceptanceChecks.delete(task) }
       if (plan.cancelled || task.status !== 'review') throw new Error('验收期间任务状态发生变化，本次不能确认完成')
@@ -2608,31 +2627,42 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
         const handoff = effectiveDelivery.handoff ?? (effectiveDelivery.inlineFiles?.length ? 'deliver' : 'continue')
         const proposed = { ...plan, tasks: plan.tasks.map(item => item.pendingAcceptance || item.id === task.id ? { ...item, status: 'accepted', review: item.pendingAcceptance ?? acceptedReview } : item) }
         const completion = buildCompletion(proposed)
-        const continuation = completion && sourceOf(plan.sessionId)?.messageId && sourceOf(plan.sessionId).messageId !== plan.source?.messageId
-          ? '旧需求计划已验收；当前还有另一项已确认需求：' + sourceOf(plan.sessionId).text + '。请继续处理当前需求，旧回执不代表新需求已完成。' : null
-        const wantsConclude = Boolean(completion && handoff === 'deliver' && !continuation && !pendingMessages(plan.sessionId).length)
-        if (wantsConclude && typeof exec.concludeTurn !== 'function') throw new Error('DSH 未提供 concludeTurn，不能保证验收后自动结束')
+        const defer = async (reason = '验收期间收到用户补充，原结果尚未验收') => {
+          delete task.pendingAcceptance
+          remember(plan, 'task.acceptance_deferred', reason, task)
+          await save()
+        }
         invalidateCompletion(plan)
         task.pendingAcceptance = acceptedReview
-        try { await save() }
+        let continuation, wantsConclude
+        try {
+          await save()
+          exec.signal?.throwIfAborted()
+          if (plan.cancelled || task.status !== 'review' || task.pendingAcceptance !== acceptedReview) throw new Error('验收期间任务状态发生变化，本次不能确认完成')
+          if (unresolvedInputs(plan).length) {
+            await defer()
+            return { status: planStatus(plan), task: clone(task) }
+          }
+          const source = sourceOf(plan.sessionId)
+          continuation = completion && source?.messageId && source.messageId !== plan.source?.messageId
+            ? '旧需求计划已验收；当前还有另一项已确认需求：' + source.text + '。请继续处理当前需求，旧回执不代表新需求已完成。' : null
+          wantsConclude = Boolean(completion && handoff === 'deliver' && !continuation)
+          if (wantsConclude && typeof exec.concludeTurn !== 'function') throw new Error('DSH 未提供 concludeTurn，不能保证验收后自动结束')
+        }
         catch (error) { if (task.pendingAcceptance === acceptedReview) delete task.pendingAcceptance; throw error }
         stagedResults.set(exec, {
+          acceptanceSessionId: plan.sessionId,
           async commit() {
             if (task.status !== 'review' || task.pendingAcceptance !== acceptedReview || plan.cancelled) return
-            if (unresolvedInputs(plan).length) {
-              delete task.pendingAcceptance
-              remember(plan, 'task.acceptance_deferred', '验收期间收到用户补充，原结果尚未验收', task)
-              await save(); return
-            }
+            if (unresolvedInputs(plan).length) return defer()
             try {
-              await assertArtifactsCurrent(task, plan.cwd ?? parent.session?.header?.cwd)
-              await checkAcceptedArtifacts(plan, task, plan.cwd ?? parent.session?.header?.cwd)
+              await assertArtifactsCurrent(task, cwd)
+              await checkAcceptedArtifacts(plan, cwd, task)
+            } catch (error) {
+              return defer(messageOf(error))
             }
-            catch (error) {
-              delete task.pendingAcceptance
-              remember(plan, 'task.acceptance_deferred', messageOf(error), task)
-              await save(); return
-            }
+            if (task.status !== 'review' || task.pendingAcceptance !== acceptedReview || plan.cancelled) return
+            if (unresolvedInputs(plan).length) return defer()
             closeIssues(); task.review = acceptedReview; task.status = 'accepted'; delete task.pendingAcceptance
             if (presentation) plan.deliveryOptions = presentation
             remember(plan, 'task.accepted', '主 Agent 已逐条验收通过', task, { findings: task.review.findings })
@@ -2643,7 +2673,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
                 remember(plan, 'plan.receipt', completionText(completion), undefined, { completion })
               } else finishPlan(plan)
             }
-            if (plan.completion?.outcome === 'completed' && !plan.delivery) {
+            if (plan.completion?.outcome === 'completed' && plan.delivery?.receiptId !== plan.completion.id) {
               plan.delivery = await buildDelivery(plan, plan.completion)
               plan.delivery.callId = exec.callId
               const events = parent.session.snapshotEvents?.() ?? []
@@ -2760,11 +2790,11 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
   const routeTool = (name, description, properties, required, execute, child = false) => {
     const definition = { name, description, parameters: { ...object(properties), required },
       output: { schema: { type: 'object', additionalProperties: true }, render: (args, value) => [{ type: 'text', text: value.completion
-        ? [completionText(value.completion), value.continuation, ...(value.nextAction?.type !== 'finished' ? [JSON.stringify({ context: value.context && compactContext(value.context), nextAction: value.nextAction })] : [])].filter(Boolean).join('\n')
+        ? [completionText(value.completion), value.continuation, value.nextStep, ...(value.nextAction?.type !== 'finished' ? [JSON.stringify({ context: value.context && compactContext(value.context), nextAction: value.nextAction })] : [])].filter(Boolean).join('\n')
         : JSON.stringify(args.detail === 'full' ? { ...value, ...(value.context ? { context: compactContext(value.context) } : {}) } : compactResult(value)) }] },
       async execute(args, exec) {
         try {
-          await ready; if (committing.size) await Promise.all(committing); if (!child) own(exec)
+          await ready; if (committing.size) await Promise.all(committing.keys()); if (!child) own(exec)
           const value = await execute(args, exec), plan = plans.get(exec.agent?.id)
           if (child || !value || typeof value !== 'object') return value
           const action = nextAction(plan, exec.agent.id, value.completion ?? plan?.completion)
@@ -3059,7 +3089,14 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     if (original && !newRequest && original.requestId === sourceOf(parent.id)?.messageId) preserveRequirements(original.items, validated.requirements)
     const cwd = await planDirectory(args, parent, validated.tasks)
     validateChecks(validated.tasks, parent, exec.toolSet, errors)
+    if (previous?.delivery && previous.delivery.status !== 'delivered') {
+      await publishDelivery(previous, parent, exec.signal)
+      exec.signal?.throwIfAborted()
+      if (previous.delivery?.status === 'failed' && Number.isSafeInteger(previous.delivery.turn)) throw new Error('上一阶段交付尚未写入，请先补发再开始下一阶段：' + previous.delivery.error)
+      if (!['accepted', 'cancelled'].includes(planStatus(previous))) throw new Error('上一阶段的产物已变化，请在原任务卡重新验证和验收后再开始下一阶段')
+    }
     if (args.decisionReason !== undefined) await recordDecision({ mode: 'delegate', reason: args.decisionReason, relation: args.relation, messageId: args.messageId }, exec)
+    if (plans.get(parent.id) !== previous) throw new Error('当前计划已变更，请读取 delegation_status 后继续')
     if (!previous && plans.size >= MAX_PLANS) {
       const oldest = [...plans.values()].filter(plan => ['accepted', 'cancelled'].includes(planStatus(plan)) &&
         (!plan.cancellation?.cleanup || plan.cancellation.cleanup.status === 'completed')).sort((a, b) => a.updatedAt - b.updatedAt)[0]
@@ -3335,6 +3372,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       return records.read(id)
     },
     get storageError() { return storageError },
+    acceptanceCommits,
     get archiveWarning() { return archiveFailure?.message ?? null },
     archiveWarningFor(sessionId) { return sessionId === null || archiveFailure?.sessionId === sessionId ? archiveFailure?.message ?? null : null },
     summary(sessionId) {
@@ -3357,7 +3395,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       const interruption = plan.interruption && !plan.interruption.resumedAt
         ? '执行已中断，原任务和证据保留；用户明确继续后用 delegation_run 恢复，不必新建计划。已返回报告继续验证验收，服务错误仍需单独处理后重试。' : ''
       const reading = !plan.completion && !plan.cancelled && plan.tasks.some(task => !['accepted', 'cancelled'].includes(task.status) && task.writes.length) ? MANAGED_READ_GUIDANCE : ''
-      return [`当前计划：${brief(plan.goal, 200)}\n状态：${planStatus(plan)}；${plan.tasks.map(task => `${task.id}=${task.status}${task.audit ? '（独立审查=' + task.audit.status + '）' : ''}`).join('，')}。启动预算：${budget.used}/${budget.limit}，剩余 ${budget.remaining}（含独立审查）。调用 delegation_status 获取证据并继续监督；最终交付结论以程序回执为准，最后一次验收后自动结束，不用 stop 清理。`, plan.completion ? completionText(plan.completion) : '尚未完成。报告由原执行者提交，主控等待通知后验证验收；团队看板和 list_agents 不是托管任务的完成依据。', coordination, issue ? issue.message + '。' + issue.action : '', pending, waiting, paused,
+      return [`当前计划：${brief(plan.goal, 200)}\n状态：${planStatus(plan)}；${plan.tasks.map(task => `${task.id}=${task.status}${task.audit ? '（独立审查=' + task.audit.status + '）' : ''}`).join('，')}。启动预算：${budget.used}/${budget.limit}，剩余 ${budget.remaining}（含独立审查）。`, plan.completion ? completionText(plan.completion) : '尚未完成。报告由原执行者提交，主控等待通知后验证验收；调用 delegation_status 获取证据并继续监督。', coordination, issue ? issue.message + '。' + issue.action : '', pending, waiting, paused,
         interruption, association, reading, failures.length ? `失败原因：\n${failures.join('\n')}` : ''].filter(Boolean).join('\n')
     },
     hasPending: sessionId => { const plan = pendingPlan(sessionId); return Boolean(plan && isCurrentPlan(plan)) },
@@ -3386,7 +3424,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
         }
       }
       for (const handle of live.values()) { clearTaskTimers(handle); handle.controller.abort(new Error('插件停止')) }
-      await Promise.allSettled([...committing])
+      await Promise.allSettled(committing.keys())
       const unconfirmed = new Set([...stagedResults.values(), ...[...pendingTransports.values()].flat()])
       stagedResults.clear(); pendingTransports.clear()
       await Promise.allSettled([...unconfirmed].map(transaction => commitToolResult(transaction, false)))

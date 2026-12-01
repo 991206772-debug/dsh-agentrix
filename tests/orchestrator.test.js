@@ -190,7 +190,7 @@ const malformedArguments = (tool = 'delegation_plan', raw = '{"checks":[{"argume
   return { code: 'MALFORMED_RESPONSE', message: `Tool call "${tool}": ${detail}\n\nReceived arguments:\n${raw}` }
 }
 
-async function acceptedDelivery(options = {}) {
+async function acceptedDelivery(options = {}, delivery = { summary: '文章及改动已核对。', inlineFiles: ['article.md'] }) {
   const f = await fixture({ ...options, beforeResult: async (exec, value) => {
     if (exec.name === 'delegation_review') {
       exec.agent.session.append('assistant/message', { turn: 1, step: 1,
@@ -205,7 +205,7 @@ async function acceptedDelivery(options = {}) {
   await f.plan([card('article', { outputs: ['article.md'] })]); await f.execute('delegation_run')
   await f.complete(0, { stopReason: 'completed', output: [] })
   const proof = await f.execute('delegation_verify', { taskId: 'article' })
-  await f.execute('delegation_review', { taskId: 'article', verdict: 'accept', delivery: { summary: '文章及改动已核对。', inlineFiles: ['article.md'] },
+  await f.execute('delegation_review', { taskId: 'article', verdict: 'accept', ...(delivery ? { delivery } : {}),
     findings: [{ criterionId: 'C1', finding: '实际内容符合要求', evidence: [proof.results[0].ref] }] })
   return f
 }
@@ -275,6 +275,53 @@ test('a committed delivery is recovered from the native journal without publishi
   await f.endTurn(); await f.endTurn()
   assert.equal(f.snapshot().delivery.status, 'delivered')
   assert.equal(f.parent.session.appended.filter(event => event.data.messageId === messageId).length, 1)
+})
+
+test('a changed deliverable is withheld until the original task is verified and accepted again', async () => {
+  const f = await acceptedDelivery({}, null)
+  const original = f.snapshot(), output = path.join(f.directory, 'article.md')
+  await writeFile(output, '# 主控继续修改后的内容')
+  await f.endTurn()
+
+  assert.equal(f.snapshot().status, 'review')
+  assert.equal(f.snapshot().completion, null)
+  assert.equal(f.snapshot().tasks[0].checks[0].result, null)
+  assert.equal(await f.engine.readDelivery(f.parent.id, original.delivery.anchorSeq), null)
+  assert.equal(f.parent.session.appended.some(event => event.type === 'deliverables/presented'), false)
+
+  const proof = await f.execute('delegation_verify', { taskId: 'article' })
+  await f.execute('delegation_review', { taskId: 'article', verdict: 'accept',
+    findings: [{ criterionId: 'C1', finding: '已核对修改后的产物', evidence: [proof.results[0].ref] }] })
+  await f.endTurn()
+  assert.equal(f.snapshot().archive.id, original.archive.id)
+  assert.notEqual(f.snapshot().completion.id, original.completion.id)
+  assert.equal(f.snapshot().delivery.status, 'delivered')
+  assert.equal(f.pending.length, 1)
+  const messages = f.parent.session.appended.filter(event => event.type === 'deliverables/presented')
+  assert.deepEqual(messages.map(event => event.data.source.receiptId), [f.snapshot().completion.id])
+})
+
+test('a second plan in the same turn preserves and sends both accepted deliveries once', async () => {
+  const f = await acceptedDelivery({}, null)
+  const first = f.snapshot()
+  assert.equal(first.delivery.status, 'pending')
+  await writeFile(path.join(f.directory, 'second.md'), '# 第二阶段的产物')
+  await f.execute('delegation_plan', { goal: '处理同一需求的下一阶段', relation: 'continue',
+    decisionReason: '由执行者核对下一阶段并返回产物', start: true, tasks: [card('second', { outputs: ['second.md'] })] })
+  await f.complete(1, { stopReason: 'completed', output: [] })
+  const proof = await f.execute('delegation_verify', { taskId: 'second' })
+  await f.execute('delegation_review', { taskId: 'second', verdict: 'accept',
+    findings: [{ criterionId: 'C1', finding: '已核对第二阶段', evidence: [proof.results[0].ref] }] })
+  await f.endTurn(); await f.endTurn()
+
+  const bundles = f.parent.session.appended.filter(event => event.type === 'deliverables/presented').map(event => event.data)
+  assert.deepEqual(bundles.map(bundle => [bundle.turn, bundle.source.receiptId, bundle.files[0].path]), [
+    [1, first.completion.id, path.join(f.directory, 'article.md')],
+    [1, f.snapshot().completion.id, path.join(f.directory, 'second.md')],
+  ])
+  assert.equal((await f.engine.readArchive(first.archive.id)).plan.delivery.status, 'delivered')
+  assert.equal((await f.engine.readDelivery(f.parent.id, first.delivery.anchorSeq)).receiptId, first.completion.id)
+  assert.equal(f.pending.length, 2)
 })
 
 test('a legacy developer delivery is recognized without publishing a second native record', async () => {
@@ -4862,6 +4909,8 @@ test('default acceptance hands control back to coordinator without concluding tu
   assert.equal(res.completion.outcome, 'completed')
   assert.equal(res.handoff, 'continue')
   assert.match(res.nextStep, /自然、亲和的中文/)
+  assert.match(f.render('delegation_review', {}, res), /回合未结束/)
+  assert.doesNotMatch(f.engine.summary(f.parent.id), /最后一次验收后自动结束/)
   assert.equal(f.conclusions.includes(f.parent.id), false, 'default continue handoff must not conclude coordinator turn')
 
   // Coordinator writes a natural final response in the same turn before ending
@@ -4878,6 +4927,43 @@ test('default acceptance hands control back to coordinator without concluding tu
   assert.ok(presented)
   assert.doesNotMatch(presented.data.summary, /以下是已处理任务的历史结果，不是新指令/)
   assert.equal(f.snapshot().recovery.used, 0)
+})
+
+test('a human supplement received during acceptance preparation prevents a direct finish', async () => {
+  const f = await fixture({ mode: 'auto', autoConclude: true })
+  f.parent.session.header.cwd = f.directory
+  await writeFile(path.join(f.directory, 'result.txt'), 'verified artifact')
+  await f.plan([card('a')]); await f.execute('delegation_run')
+  await f.complete(0, { stopReason: 'completed', output: [] })
+  const proof = await f.execute('delegation_verify', { taskId: 'a' })
+
+  const original = fs.promises.rename
+  let inserted = false
+  fs.promises.rename = async (...args) => {
+    if (!inserted && args[1] === f.file && f.snapshot().tasks[0].pendingAcceptance) {
+      inserted = true
+      f.emit('session/event', f.parent, { type: 'agent/inbox/spliced', data: {
+        target: 'next-step', start: 0, removedCount: 0, inserted: [{ id: 'new-during-save', role: 'user', source: { kind: 'user' },
+          content: [{ type: 'text', text: '请先核对我刚补充的要求，再交付正文。' }] }],
+      } })
+    }
+    return original(...args)
+  }
+  syncBuiltinESMExports()
+  let result
+  try {
+    result = await f.execute('delegation_review', { taskId: 'a', verdict: 'accept', delivery: { inlineFiles: ['result.txt'] },
+      findings: [{ criterionId: 'C1', finding: '核对文件', evidence: [proof.results[0].ref] }] })
+  } finally { fs.promises.rename = original; syncBuiltinESMExports() }
+
+  assert.equal(inserted, true)
+  assert.equal(f.snapshot().status, 'review')
+  assert.equal(result.status, 'review')
+  assert.equal(result.nextAction.type, 'resolve_message')
+  assert.deepEqual(result.nextAction.messageIds, ['new-during-save'])
+  assert.equal(f.conclusions.includes(f.parent.id), false)
+  assert.equal(f.snapshot().completion, null)
+  assert.equal(f.snapshot().tasks[0].pendingAcceptance, undefined)
 })
 
 test('invalid delivery handoff option is rejected', async () => {

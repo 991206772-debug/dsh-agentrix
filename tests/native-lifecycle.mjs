@@ -5,7 +5,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
-import { apply } from '../index.js'
+const { apply } = await import(process.env.AGENTRIX_PACKAGE_ROOT
+  ? pathToFileURL(path.join(process.env.AGENTRIX_PACKAGE_ROOT, 'index.js')).href : new URL('../index.js', import.meta.url).href)
 
 const moduleRoot = process.env.DSH_MODULE_ROOT
 if (!moduleRoot) throw new Error('DSH_MODULE_ROOT is required')
@@ -23,7 +24,8 @@ const { SubagentRuntime } = await native('dsh-subagent')
 const Spawn = await native('dsh-subagent-spawn-in-process')
 const directory = await mkdtemp(path.join(os.tmpdir(), 'dsh-completion-native-'))
 const truncateOutput = process.argv.includes('--truncate-output')
-const coordinatorReview = process.argv.includes('--coordinator-review')
+const handoffNextPlan = process.argv.includes('--handoff-next-plan')
+const coordinatorReview = handoffNextPlan || process.argv.includes('--coordinator-review')
 const requirementContract = process.argv.includes('--requirements')
 const continuous = process.argv.includes('--continuous')
 const benchmark = process.argv.includes('--benchmark')
@@ -88,6 +90,7 @@ async function until(predicate, label) {
   throw new Error('Timed out: ' + label)
 }
 let parent, handle, nextCall = 0
+let firstStage
 class ScriptedAdapter extends LlmAdapter {
   async resolveModel(provider, model, signal) {
     const info = await super.resolveModel(provider, model, signal)
@@ -222,7 +225,20 @@ class ScriptedAdapter extends LlmAdapter {
         for (const name of ['team_task_create', 'team_task_update', 'wait_agent', 'subagent']) assert.ok(!names.includes(name), name + ' must be hidden from the managed coordinator')
         assert.ok(names.includes('team_task_list'), 'read-only board observation remains available')
       }
-      if (requestRefusal) {
+      if (!baseline && !finalDelivery && !activeNewRequest && plan?.completion?.outcome === 'completed') {
+        const prompt = JSON.stringify(request.messages.filter(message => message.role === 'system'))
+        assert.match(prompt, /状态：accepted/, 'the first request after review reads the committed plan state')
+        assert.match(JSON.stringify(request.messages), /回合未结束/, 'the native review result gives the next step to the coordinator')
+        if (handoffNextPlan && task.id === 'a') {
+          assert.equal(plan.delivery.status, 'pending')
+          firstStage = plan
+          block = tool('delegation_plan', { relation: 'continue', start: true, goal: '同一轮继续第二阶段',
+            decisionReason: '第一阶段已验收，第二阶段另由执行者核对。', tasks: [{ id: 'b', title: '第二阶段',
+              instructions: '核对文件并正式报告', scope: '隔离目录', outputs: [deliverablePath], writes: [], complexity: 'routine',
+              reviewPolicy: 'coordinator', reviewReason: '静态核对，由主控验收即可。', criteria: ['文件包含 verified'],
+              checks: [{ tool: 'read', arguments: { path: deliverablePath } }] }] })
+        } else block = { type: 'text', text: '本次核对已完成，文件内容符合要求。' }
+      } else if (requestRefusal) {
         if (!plan) block = tool('delegation_plan', { goal: '一个请求被拒绝时，另一同模型任务继续', decisionReason: '并行核对两个隔离任务，失败项保留原因，不取消正常执行者。', start: true,
           tasks: ['a', 'b'].map(id => ({ id, title: '隔离任务 ' + id, instructions: '只读取隔离文件并正式报告', scope: '隔离目录',
             outputs: [deliverablePath], writes: [], complexity: 'routine', criteria: ['文件包含 verified'], checks: [{ tool: 'read', arguments: { path: deliverablePath } }] })) })
@@ -307,8 +323,9 @@ class ScriptedAdapter extends LlmAdapter {
         await until(async () => (await state()).plans[0].tasks[0].audit?.status === 'completed', 'review report returned before scripted coordinator quota error')
         throw new LlmError('429: exceed quota limit', 'QUOTA')
       }
-      else if (task.status === 'review' && !task.checks[0].result) block = tool('delegation_verify', { taskId: 'a', ...(requirementContract ? {} : { checkIndex: 0 }) })
-      else if (task.status === 'review') block = tool('delegation_review', { taskId: 'a', verdict: 'accept',
+      else if (handoffNextPlan && task.status === 'running') block = tool('delegation_wait', {})
+      else if (task.status === 'review' && !task.checks[0].result) block = tool('delegation_verify', { taskId: task.id, ...(requirementContract ? {} : { checkIndex: 0 }) })
+      else if (task.status === 'review') block = tool('delegation_review', { taskId: task.id, verdict: 'accept',
         ...(finalDelivery ? { delivery: { summary: '隔离正文已验收并交付。', inlineFiles: [fixturePath] } } : {}),
         findings: task.criteria.map((_criterion, criterion) => ({ criterion, ...(requirementContract ? { status: 'pass' } : {}), finding: '已读取隔离文件并核对要求', evidence: (requirementContract ? task.checks : [task.checks[0]]).map(check => check.result.callId) })) })
       else if ((truncateOutput || supplement) && task.status === 'running') block = { type: 'text', text: '等待原子代理报告和独立审查返回。' }
@@ -597,6 +614,16 @@ try {
     assert.equal(events.filter(event => event.id === 'root' && event.type === 'turn/end').length, 1)
     assert.equal(result.sessions[0].delegationAvailability.status, 'available')
     console.log('PASS: native direct edit failure survives read and unrelated file success; same coordinator repairs once; unresolved mode=' + directUnresolved)
+  } else if (handoffNextPlan) {
+    assert.equal(plan.tasks[0].id, 'b')
+    assert.equal(plan.completion.outcome, 'completed')
+    const journal = parent.session.snapshotEvents()
+    const deliveries = journal.filter(event => event.type === 'deliverables/presented')
+    assert.deepEqual(deliveries.map(event => event.data.source.receiptId), [firstStage.completion.id, plan.completion.id])
+    assert.ok(deliveries.every(event => event.data.turn === 1 && journal.some(call => call.type === 'tool/call' && call.data.callId === event.data.callId)))
+    assert.equal(JSON.parse(await readFile(path.join(firstStage.archive.directory, 'task.json'), 'utf8')).delivery.status, 'delivered')
+    assert.equal(new Set(requests.filter(request => request.role === 'worker').map(request => request.sessionId)).size, 2)
+    console.log('PASS: native coordinator continues after acceptance and publishes both plans in one turn, bound to their own review calls')
   } else if (dependentStages || activeNewRequest) {
     assert.equal(plan.completion.outcome, 'completed')
     assert.equal(plan.recovery.used, 0)
@@ -609,11 +636,11 @@ try {
     if (dependentStages) {
       assert.ok(plan.tasks.every(task => task.status === 'accepted'))
       if (ergonomics) {
-        assert.ok(requests.filter(request => request.role === 'coordinator').length <= 13, 'no status polling requests while the same workers run')
+        assert.ok(requests.filter(request => request.role === 'coordinator').length <= 14, 'no status polling requests while the same workers run')
         assert.equal(plan.tasks[2].audit.status, 'completed')
         assert.equal(plan.tasks[2].audit.modelRoute.actual.model, 'coordinator')
         console.log('PASS: role-specific native schemas, phase-hidden tools keep API and coordinator prompt available, three event waits, criterion/evidence references, independent audit and exact-once receipt/release')
-      } else assert.equal(requests.filter(request => request.role === 'coordinator').length, 11)
+      } else assert.equal(requests.filter(request => request.role === 'coordinator').length, 12)
       assert.equal(requests.filter(request => request.role === 'worker').length, 6)
     }
     console.log('PASS: native ' + (dependentStages ? 'three dependency stages wait, report, verify and accept without completion recovery or replacement workers' : 'new direct demand writes and verifies an unrelated file while the original child continues; overlapping write is denied; the original plan later receives actual acceptance'))
@@ -739,10 +766,11 @@ try {
     console.log('PASS: native final delivery commits one identified delivery record after acceptance and before turn/end, retains inline text, and adds no model call')
   }
   const coordinatorCalls = requests.filter(request => request.sessionId === 'root').length
-  if (truncateOutput) assert.ok(coordinatorCalls >= 7 && coordinatorCalls <= 8, 'the original coordinator resumes each truncated output and may wait once for the child')
-  else if (progressReview) assert.ok(coordinatorCalls >= 6 && coordinatorCalls <= 8, 'only bounded progress supervision adds coordinator calls')
-  else if (continuous || earlyEvidence) assert.ok(coordinatorCalls >= 5 && coordinatorCalls <= 8, 'one repeated-observation inquiry and report-confirmation wait add bounded supervision rather than completion recovery')
-  else assert.equal(coordinatorCalls, coordinationConflict ? 12 : supplement ? 8 : 5, 'only the scripted operations and existing recovery use the original coordinator')
+  const summaryCalls = finalDelivery || baseline ? 0 : 1
+  if (truncateOutput) assert.ok(coordinatorCalls >= 7 + summaryCalls && coordinatorCalls <= 8 + summaryCalls, 'the original coordinator resumes each truncated output and may wait once for the child')
+  else if (progressReview) assert.ok(coordinatorCalls >= 6 + summaryCalls && coordinatorCalls <= 8 + summaryCalls, 'only bounded progress supervision adds coordinator calls')
+  else if (continuous || earlyEvidence) assert.ok(coordinatorCalls >= 5 + summaryCalls && coordinatorCalls <= 8 + summaryCalls, 'one repeated-observation inquiry and report-confirmation wait add bounded supervision rather than completion recovery')
+  else assert.equal(coordinatorCalls, (coordinationConflict ? 12 : supplement ? 8 : 5) + summaryCalls, 'the default acceptance adds one coordinator summary, explicit delivery keeps the original count')
   if (progressReview) {
     assert.equal(plan.tasks[0].attempts, 1)
     assert.equal(plan.tasks[0].supervision.used, 0)

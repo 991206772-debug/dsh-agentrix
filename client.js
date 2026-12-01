@@ -2010,16 +2010,19 @@ window.__ModuleLoader__.load({
     const deliveryMessages = new Map()
     function DeliveryMessage({ t, delivery, openFile }) {
       const failed = delivery.status === 'failed'
+      const showResults = delivery.status === 'delivered' || failed
+      const files = showResults ? delivery.files ?? [] : []
+      const documents = showResults ? delivery.documents ?? [] : []
       return h('section', { className: 'ddf-delivery', 'data-delivery-receipt': delivery.receiptId },
         h('style', null, '.ddf-delivery{margin:18px 0;color:var(--dsw-alias-label-primary,#1f2329);font:inherit;line-height:1.8;overflow-wrap:anywhere}.ddf-delivery>p{margin:10px 0}.ddf-delivery-files{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0}.ddf-delivery-files button{border:1px solid var(--dsw-alias-border-l1,#d0d3d8);border-radius:6px;padding:7px 12px;background:transparent;color:inherit;font:inherit;cursor:pointer}.ddf-delivery-document{margin-top:22px;padding-top:14px;border-top:1px solid var(--dsw-alias-border-l1,#e5e6eb)}.ddf-delivery-document p{white-space:pre-wrap;margin:12px 0}.ddf-delivery-document h2,.ddf-delivery-document h3{margin:20px 0 10px;line-height:1.5}.ddf-delivery-error{color:var(--dsw-alias-state-danger-primary,#d14343)}'),
         h('div', { role: failed ? 'alert' : 'status' }, h('strong', null, t(delivery.status === 'pending' ? 'delivery.pending' : failed ? 'delivery.failed' : 'delivery.title')),
           ' · ', fill(t('completion.accepted'), { done: delivery.accepted, total: delivery.total })),
         h('p', null, delivery.summary),
         failed ? h('p', { className: 'ddf-delivery-error' }, delivery.error, '。', t('delivery.failedHint')) : null,
-        h('div', { className: 'ddf-delivery-files' }, ...(delivery.files ?? []).map(file => typeof openFile === 'function'
+        files.length ? h('div', { className: 'ddf-delivery-files' }, ...files.map(file => typeof openFile === 'function'
           ? h('button', { key: file.path, type: 'button', 'data-delivery-file': file.path, title: file.path, onClick: () => openFile(file.path) }, file.label)
-          : h('p', { key: file.path }, file.label, '：', h('code', null, file.path)))),
-        ...(delivery.documents ?? []).map(document => h('article', { key: document.path || document.label, className: 'ddf-delivery-document' },
+          : h('p', { key: file.path }, file.label, '：', h('code', null, file.path)))) : null,
+        ...documents.map(document => h('article', { key: document.path || document.label, className: 'ddf-delivery-document' },
           document.error ? h('p', { className: 'ddf-delivery-error' }, t('delivery.readFailed'), document.label, '（', document.error, '）')
             : (document.content || '').split(/\r?\n\s*\r?\n/).map((paragraph, index) => {
               const heading = /^(#{1,6})\s+([^\r\n]+)$/.exec(paragraph)

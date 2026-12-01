@@ -37,7 +37,7 @@ const MAX_BODY_BYTES = 64 * 1024
 const DISCIPLINE = [
   "委派后主控规划验收、worker执行。complexity看未决难点；显式填reviewPolicy/reviewReason按风险审查。审查用分发者模型，delegation_models查模型。",
   "delegation_verify后delegation_review按criterionId/ref验收。标准限用户要求及必要验证；重要问题返工，minor记录，复查不扩围。",
-  "relation:new/continue/update/question；补充先答复，变更steer原代理，答复acknowledge。修改失败须修复并核对原产物。",
+  "delegation_decide的relation:new/continue/update/question。补充先答复，变更steer原代理，答复acknowledge。修改失败须修复并核对原产物。",
   "有进展不停不换代理；按nextAction等通知。交report，长调查/阻塞记checkpoint。",
   "stop须理由；验收默认continue由主控总结或继续，传inlineFiles/deliver才结束。对用户只讲结论、风险与建议，勿念内部术语。",
 ].join('\n')
@@ -1180,6 +1180,38 @@ export function apply(ctx) {
     }
   }
 
+  const disciplineSection = 'dsh-delegation-first: discipline'
+  const renderCoordinatorDiscipline = agentId => {
+    try {
+      if (!current.enabled) return ''
+      const summary = orchestration.summary(agentId)
+      const state = states.get(agentId), missing = state?.delegationAvailability?.status === 'unavailable'
+        ? '当前会话的委派入口不可用。请明确告知用户并检查插件启用状态，不要宣称已派发子代理。' : ''
+      const failures = state?.execution?.unresolvedChanges ?? []
+      const unresolved = failures.length ? '尚未成功修改：' + failures.map(item => `${item.target || item.tool}（${item.reason}）`).join('；') : ''
+      const decision = orchestration.decisionFor(agentId)
+      const messages = orchestration.pendingMessages(agentId)
+      const pending = messages.length && !summary ? '待关联用户消息（仅事实，尚未归属需求）：' + messages.map(message => message.messageId + '：' + message.text.slice(0, 180)).join('；') + '。新委派用 delegation_plan({relation,decisionReason,start:true,...}) 同时关联并派发；' + (current.mode === 'strict' ? '多条消息分别关联用 delegation_decide，工具任务必须 delegate，纯文字直接答复。' : '直接执行或多条消息分别关联才用 delegation_decide，不能按字数猜测。') : ''
+      const choice = orchestration.decisionCurrent(agentId) ? '主控当前阶段已记录执行方式：' + decision.mode + '。已确认的原委派计划继续监督验收，不因当前阶段 direct 而取消或接管；范围未变无需重复记录。'
+        : current.mode === 'auto' ? '当前消息关系或判断尚未登记；auto 普通操作仍可直接执行，请在原有步骤中先用 delegation_decide 登记消息用途和真实理由，不要沿用不再适用的旧说明。纯文字问答不为登记额外续跑。委派用 delegation_plan({relation,decisionReason,start:true,...})，无需单独 decide/run。'
+          : current.mode === 'strict' ? '严格模式下工具任务必须委派，旧 direct 记录仅供历史参考。新委派用 delegation_plan({relation,decisionReason,start:true,...})；纯文字直接答复，不为登记额外续跑。'
+            : '本需求尚未记录判断或范围已补充；新委派用 delegation_plan({relation,decisionReason,start:true,...})，无需单独 decide/run；直接执行先记录 direct。'
+      const checks = orchestration.checkGuidance(agentId)
+      return [discipline(current), pending, choice, checks, missing, unresolved, summary].filter(Boolean).join('\n\n')
+    } catch {
+      return discipline(current)
+    }
+  }
+  const offPromptAssembly = ctx.on('system-prompt/assemble', async (assembly, { agent }, next) => {
+    const pending = agent && orchestration.acceptanceCommits(agent.id)
+    if (!pending || !assembly.sections.some(section => section.name === disciplineSection)) return next()
+    // The host assembles section text before this hook, while tools/result saves asynchronously.
+    await pending
+    const result = await next()
+    return { ...result, sections: result.sections.map(section => section.name === disciplineSection
+      ? { ...section, text: renderCoordinatorDiscipline(agent.id) } : section) }
+  }, { global: true })
+
   /**
    * Attach the section to one live agent, if it is a coordinator.
    *
@@ -1216,33 +1248,9 @@ export function apply(ctx) {
 
     try {
       const dispose = agent.ctx.systemPrompt.section({
-        name: 'dsh-delegation-first: discipline',
+        name: disciplineSection,
         order: 700,
-        // Called on every prompt assembly, so it reads the judgement of the turn
-        // being assembled: the section follows the turn without being
-        // re-registered. No judgement (plugin activated mid-turn, scoring
-        // failed) simply means the plain discipline.
-        text: () => {
-          try {
-            if (!current.enabled) return ''
-            const summary = orchestration.summary(agentId)
-            const state = states.get(agentId), missing = state?.delegationAvailability?.status === 'unavailable'
-              ? '当前会话的委派入口不可用。请明确告知用户并检查插件启用状态，不要宣称已派发子代理。' : ''
-            const failures = state?.execution?.unresolvedChanges ?? []
-            const unresolved = failures.length ? '尚未成功修改：' + failures.map(item => `${item.target || item.tool}（${item.reason}）`).join('；') : ''
-            const decision = orchestration.decisionFor(agentId)
-            const messages = orchestration.pendingMessages(agentId)
-            const pending = messages.length && !summary ? '待关联用户消息（仅事实，尚未归属需求）：' + messages.map(message => message.messageId + '：' + message.text.slice(0, 180)).join('；') + '。新委派用 delegation_plan({relation,decisionReason,start:true,...}) 同时关联并派发；' + (current.mode === 'strict' ? '多条消息分别关联用 delegation_decide，工具任务必须 delegate，纯文字直接答复。' : '直接执行或多条消息分别关联才用 delegation_decide，不能按字数猜测。') : ''
-            const choice = orchestration.decisionCurrent(agentId) ? '主控当前阶段已记录执行方式：' + decision.mode + '。已确认的原委派计划继续监督验收，不因当前阶段 direct 而取消或接管；范围未变无需重复记录。'
-              : current.mode === 'auto' ? '当前消息关系或判断尚未登记；auto 普通操作仍可直接执行，请在原有步骤中先用 delegation_decide 登记消息用途和真实理由，不要沿用不再适用的旧说明。纯文字问答不为登记额外续跑。委派用 delegation_plan({relation,decisionReason,start:true,...})，无需单独 decide/run。'
-                : current.mode === 'strict' ? '严格模式下工具任务必须委派，旧 direct 记录仅供历史参考。新委派用 delegation_plan({relation,decisionReason,start:true,...})；纯文字直接答复，不为登记额外续跑。'
-                  : '本需求尚未记录判断或范围已补充；新委派用 delegation_plan({relation,decisionReason,start:true,...})，无需单独 decide/run；直接执行先记录 direct。'
-            const checks = orchestration.checkGuidance(agentId)
-            return [discipline(current), pending, choice, checks, missing, unresolved, summary].filter(Boolean).join('\n\n')
-          } catch {
-            return discipline(current)
-          }
-        },
+        text: () => renderCoordinatorDiscipline(agentId),
       })
       const disposeContext = typeof agent.ctx.systemPrompt.context === 'function' ? agent.ctx.systemPrompt.context({
         name: 'dsh-delegation-first:coordination',
@@ -1295,6 +1303,7 @@ export function apply(ctx) {
       offDecisionRecovery,
       offCoordinatorStream,
       offDirectStopping,
+      offPromptAssembly,
     ]) {
       try {
         dispose?.()

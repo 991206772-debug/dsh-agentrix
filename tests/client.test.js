@@ -3393,6 +3393,21 @@ test('final delivery shows accepted content and clickable files outside tool and
   } finally { notice.close(); f.close() }
 })
 
+test('chat withholds pending delivery files and previews until the delivery is recorded', async () => {
+  const delivery = { version: 1, sessionId: 'session-current', anchorSeq: 7, receiptId: 'pending-delivery', status: 'pending',
+    accepted: 1, total: 1, summary: '准备交付文章', remaining: [],
+    files: [{ label: '文章.md', path: 'D:/fixture/文章.md' }], documents: [{ label: '文章.md', content: '待复核的正文' }] }
+  const body = { ok: true, deliveryProtocolVersion: 1, plans: [{ sessionId: 'session-current', status: 'accepted', delivery }], sessions: [] }
+  const f = await sidebarFixture(undefined, { fetchState: async () => ({ ok: true, json: async () => body }) })
+  const notice = f.mountNotice('session-current', 7)
+  try {
+    notice.update({ openFile: () => {} }); await notice.flush()
+    assert.match(notice.text(), /正在发送结果/)
+    assert.doesNotMatch(notice.text(), /待复核的正文/)
+    assert.equal(notice.nodes('button').some(node => node.props['data-delivery-file']), false)
+  } finally { notice.close(); f.close() }
+})
+
 test('historical final delivery stays on its own reply when another request becomes current', async () => {
   const delivery = { version: 1, sessionId: 'session-current', anchorSeq: 10, receiptId: 'old-delivery', status: 'delivered',
     outcome: 'completed', accepted: 1, total: 1, summary: '上一项文章已交付。', remaining: [], files: [], documents: [{ label: '原文章', content: '原任务的完整正文。' }] }

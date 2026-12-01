@@ -1,5 +1,6 @@
 // Installed AgentLoop/ToolRuntime/SubagentRuntime, real isolated files, scripted model only.
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import { lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -28,6 +29,7 @@ if (maven) {
 }
 if (!process.env.DSH_MODULE_ROOT) throw new Error('DSH_MODULE_ROOT is required')
 const native = name => import(pathToFileURL(path.join(process.env.DSH_MODULE_ROOT, name, 'lib/index.js')).href)
+const legacyTeam = scenario === 'project-directory' && !existsSync(path.join(process.env.DSH_MODULE_ROOT, 'dsh-agent-team', 'lib/index.js'))
 const { Context } = await native('cordis')
 const { LlmAdapter, createUserMessage } = await native('dsh-llm')
 const { ToolRuntime, defineTool } = await native('dsh-tools')
@@ -61,8 +63,9 @@ ctx.plugin(ToolRuntime)
 if (['delivery-persistence', 'project-directory'].includes(scenario)) ctx.plugin(await native('dsh-session-persistence-jsonl'), { root: path.join(directory, 'sessions'), compression: 'none' })
 ctx.plugin(await native('dsh-subagent-spawn-in-process'))
 if (scenario === 'project-directory') {
-  ctx.plugin((await native('dsh-experimental-agent-team')).TeamService)
-  ctx.plugin(await native('dsh-experimental-tool-agent-team'))
+  ctx.plugin((await native(legacyTeam ? 'dsh-experimental-agent-team' : 'dsh-agent-team')).TeamService)
+  ctx.plugin(await native(legacyTeam ? 'dsh-experimental-tool-agent-team' : 'dsh-tool-agent-team'))
+  if (!legacyTeam) ctx.plugin(await native('dsh-tool-subagent-control'))
   ctx.plugin((await native('dsh-fs-local')).default, { cwd: directory })
   ctx.plugin((await native('dsh-working-directory')).default, { defaultDirectory: directory })
 }
@@ -110,11 +113,14 @@ class Adapter extends LlmAdapter {
     const state = await requestState(), plan = state.plans[0], task = plan?.tasks[0]
     if (scenario === 'project-directory' && request.sessionId === 'root') {
       const messages = JSON.stringify(request.messages)
-      assert.ok(messages.includes('You are the Team Lead named'), 'the installed native Team identity guidance is active')
-      assert.ok(request.tools.some(item => item.name === 'send_message'), 'installed native Team scope-local tools remain visible under the host restriction contract')
-      if (plan && !plan.completion) {
+      const managedPlan = Boolean(plan && !plan.completion)
+      const nativeGuidance = legacyTeam ? 'To message another teammate' : 'Agent Teams is available in this session.'
+      assert.ok(messages.includes(nativeGuidance), 'the installed native Team guidance is active')
+      assert.equal(request.tools.some(item => item.name === 'send_message'), legacyTeam || !managedPlan,
+        'scope-local messaging stays visible on older hosts; global messaging is hidden during a managed plan')
+      if (managedPlan) {
         const managed = messages.lastIndexOf('当前任务由 Agentrix 托管，taskId 不是原生 Team 成员名')
-        assert.ok(managed > messages.lastIndexOf('To message another teammate'), 'the current managed communication contract follows native Team identity')
+        assert.ok(managed > messages.lastIndexOf(nativeGuidance), 'the current managed communication contract follows the native Team guidance')
         assert.match(messages.slice(managed), /delegation_control[\s\S]*steer/)
       } else assert.ok(!messages.includes('当前任务由 Agentrix 托管，taskId 不是原生 Team 成员名'))
     }
@@ -274,6 +280,9 @@ class Adapter extends LlmAdapter {
       assert.equal(task.checks[0].result, null)
       block = cancelBackground ? tool('delegation_cancel', { reason: '停止隔离后台构建' }) : reloadBackground
         ? { type: 'text', text: '隔离命令正在后台运行。' } : tool('delegation_wait')
+    } else if (plan.completion?.outcome === 'completed') {
+      assert.match(JSON.stringify(request.messages), /回合未结束/)
+      block = { type: 'text', text: '本轮的验证已完成，交付物符合要求。' }
     } else if (task.status === 'running') block = tool('delegation_wait')
     else if (task.status === 'review' && !task.checks[0].result) block = tool('delegation_verify', { taskId: 'a' })
     else if (task.status === 'review') {
@@ -291,7 +300,8 @@ class Adapter extends LlmAdapter {
           await rm(runsFile, { recursive: true }); await rename(runsFile + '.held', runsFile)
         }
       }
-      block = tool('delegation_review', { taskId: 'a', verdict: 'accept', findings: scenario === 'project-directory'
+      block = tool('delegation_review', { taskId: 'a', verdict: 'accept',
+        ...(scenario === 'delivery-persistence' ? { delivery: { handoff: 'deliver' } } : {}), findings: scenario === 'project-directory'
         ? task.criteria.map((_, index) => ({ criterionId: 'C' + (index + 1), finding: '实际读取及原执行者补充报告符合要求', evidence: [task.checks[index ? 2 : 0].result.ref] }))
         : [{ criterionId: 'C1', ...(maven ? { status: 'pass', finding: '实际 Maven 构建退出码为 0，已核对 WAR' }
           : { finding: '实际读取符合要求' }), evidence: [task.checks[0].result.ref] }],
@@ -310,11 +320,13 @@ try {
   if (backgroundScenario) await until(() => ctx.get('jobs') && ctx.tools.get('pwsh'), 'native background jobs and PowerShell')
   if (scenario === 'project-directory') {
     await until(() => ctx.get('agentTeams'), 'native Team service')
-    const sendMessage = ctx.agentTeams.sendMessage.bind(ctx.agentTeams)
-    ctx.agentTeams.sendMessage = (...args) => { nativeTeamMessages++; return sendMessage(...args) }
+    ctx.on('tools/execute', (exec, next) => {
+      if (exec.name === 'send_message') nativeTeamMessages++
+      return next()
+    }, { global: true })
   }
   ctx.tools.setExecutor(new NativeToolExecutor(ctx))
-  if (scenario === 'project-directory') ctx.tools.register(defineTool({ name: 'send_message', description: 'Native messaging visibility probe', parameters: {},
+  if (legacyTeam) ctx.tools.register(defineTool({ name: 'send_message', description: 'Native messaging visibility probe', parameters: {},
     output: { schema: { type: 'object', additionalProperties: true }, render: () => [] },
     async execute() { throw new Error('managed workers must not call ordinary messaging') } }))
   ctx.llm.registerAdapter(['scripted'], new Adapter())
@@ -372,6 +384,7 @@ try {
   runsFile = config.file.replace(/\.json$/, '.runs.json')
   handle = await ctx.agents.create({ sessionId: 'root', meta: { cwd: directory }, agentOptions: { provider: 'scripted', model: 'coordinator' } })
   parent = handle.agent
+  if (scenario === 'project-directory' && !legacyTeam) await ctx.agentTeams.setEnabled(parent, true)
   parent.followup(createUserMessage({ content: [{ type: 'text', text: '核对隔离文件' }], source: { kind: 'user' } }))
   if (scenario === 'separate-error') {
     await until(async () => (await requestState()).plans[0]?.tasks[0].status === 'running', 'old worker started')
@@ -404,10 +417,11 @@ try {
       return projectWorkerReadEntered && events.some(event => event.sessionId === 'root' && event.type === 'tool/call' && event.data.name === 'delegation_inspect')
     }, 'inspection while the original worker is active')
     const denied = await ctx.tools.execute({ agent: parent, signal: new AbortController().signal,
-      calls: [{ type: 'tool-call', id: 'native-team-misroute-probe', name: 'send_message', arguments: JSON.stringify({ target: 'a', message: '补充原任务' }) }] })
+      calls: [{ type: 'tool-call', id: 'native-team-misroute-probe', name: 'send_message',
+        arguments: JSON.stringify({ [legacyTeam ? 'target' : 'agent']: 'a', message: '补充原任务' }) }] })
     assert.equal(denied.results.length, 1)
     assert.equal(denied.results[0].result.isError, true)
-    assert.match(JSON.stringify(denied.results[0].result.content), /DSH Agentrix[\s\S]*delegation_control[\s\S]*steer/)
+    assert.match(JSON.stringify(denied.results[0].result.content), legacyTeam ? /DSH Agentrix[\s\S]*delegation_control[\s\S]*steer/ : /unknown tool|delegation_control/i)
     assert.equal(nativeTeamMessages, 0, 'the plugin rejects taskId messaging before the native Team roster lookup')
     projectMisrouteGuarded = true
     parent.steer(createUserMessage({ content: [{ type: 'text', text: projectSupplement }], source: { kind: 'user' } }))
@@ -530,7 +544,8 @@ try {
     assert.ok(ctx.tools.schemas(parent).some(tool => tool.name === 'send_message'), 'completion restores the native Team messaging entry point')
     const completedPrompt = await ctx.systemPrompt.assemble({ agent: parent, scope: parent,
       modelSelection: parent.model.current(), signal: new AbortController().signal })
-    assert.match(completedPrompt.contexts.find(context => context.name === 'team:identity').text, /You are the Team Lead named/)
+    if (legacyTeam) assert.match(completedPrompt.contexts.find(context => context.name === 'team:identity').text, /You are the Team Lead named/)
+    else assert.match(completedPrompt.sections.find(section => section.name === 'team:policy').text, /Agent Teams is available in this session/)
     assert.equal(completedPrompt.contexts.find(context => context.name === 'dsh-delegation-first:coordination').text, '',
       'the completed plan no longer adds managed communication guidance to native prompt assembly')
     const inspection = events.find(event => event.sessionId === 'root' && event.type === 'tool/call' && event.data.name === 'delegation_inspect')
