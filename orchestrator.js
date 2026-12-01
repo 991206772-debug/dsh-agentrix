@@ -570,6 +570,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
         const call = events.findLast(event => event.type === 'tool/call' && event.data?.turn === delivery.turn && event.data.name === 'delegation_review' &&
           (!delivery.callId || event.data.callId === delivery.callId))
         if (!Number.isSafeInteger(delivery.turn) || delivery.turn < 1 || !call?.data.callId) throw new Error('交付所属回合或实际验收调用未记录，保留验收结果，不能伪造原生交付来源')
+        delivery.anchorSeq = deliveryAnchor(agent.session, delivery.turn) ?? delivery.anchorSeq
         // Native delivery records may follow step/end. Developer messages require an open step.
         event = agent.session.append('deliverables/presented', { turn: delivery.turn, callId: call.data.callId, messageId: delivery.messageId,
           source: { kind: 'delegation-delivery', receiptId: delivery.receiptId, requestId: delivery.requestId, archiveId: plan.archive.id },
@@ -990,7 +991,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     await save()
     if (!signal?.aborted && !plan.wakeSuppressed) agent.inject(runtimeMessage(plan,
       '当前任务尚未验收，不能作为已完成交付。请继续原计划，不新开代理、不用 stop 代替完成。\n' + missing.join('\n') +
-      '\n读取 delegation_status，对 review 任务调用 delegation_verify 并逐条 delegation_review；最后一次验收会自动生成交付回执，无需另写完成总结。'))
+      '\n读取 delegation_status，对 review 任务调用 delegation_verify 并逐条 delegation_review；最后一次验收会生成交付回执，默认交还主控继续推进或做自然语言总结。'))
   }, { global: true }))
   function commitToolResult(transaction, success) {
     const operation = (async () => {
@@ -1388,7 +1389,13 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     const reason = typeof args.reason === 'string' ? args.reason.trim() : ''
     const plan = plans.get(parent.id)
     const continuationRepair = relation === 'continue' && interruptedPlan(plan) && args.mode === 'delegate' && reason.length > 0
-    const changes = ['new', 'update'].includes(relation) || !entry.decision && relation !== 'question' || continuationRepair
+    const phaseTransition = relation === 'continue'
+      && Boolean(args.mode)
+      && args.mode !== entry.decision?.mode
+      && plan?.source?.messageId === entry.source?.messageId
+      && planStatus(plan) === 'accepted'
+      && reason.length > 0
+    const changes = ['new', 'update'].includes(relation) || !entry.decision && relation !== 'question' || continuationRepair || phaseTransition
     if (getConfig().enabled !== false && getConfig().mode === 'strict' && changes && args.mode === 'direct') throw new Error('严格模式的工具任务必须选择 delegate，不能登记 direct 绕过委派；纯文字可直接答复，无需为登记另开回合')
     if (changes && (!['direct', 'delegate'].includes(args.mode) || !reason || reason.length > 500)) throw new Error('新需求、范围或方案变化须提供 direct/delegate 和非空的具体理由，最多 500 字')
     if (!changes && args.mode && args.mode !== entry.decision?.mode) throw new Error('执行方式变化请使用 update 并说明理由')
@@ -2597,13 +2604,18 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       if (plan.cancelled || task.status !== 'review') throw new Error('验收期间任务状态发生变化，本次不能确认完成')
       const acceptedReview = { findings: clone(args.findings), ...(args.concernsResolution ? { concernsResolution: args.concernsResolution } : {}), at: Date.now() }
       if (plan.protocolVersion >= 2) {
-        if (typeof exec.concludeTurn !== 'function') throw new Error('DSH 未提供 concludeTurn，不能保证验收后自动结束')
+        const effectiveDelivery = presentation ?? plan.deliveryOptions ?? {}
+        const handoff = effectiveDelivery.handoff ?? (effectiveDelivery.inlineFiles?.length ? 'deliver' : 'continue')
+        const proposed = { ...plan, tasks: plan.tasks.map(item => item.pendingAcceptance || item.id === task.id ? { ...item, status: 'accepted', review: item.pendingAcceptance ?? acceptedReview } : item) }
+        const completion = buildCompletion(proposed)
+        const continuation = completion && sourceOf(plan.sessionId)?.messageId && sourceOf(plan.sessionId).messageId !== plan.source?.messageId
+          ? '旧需求计划已验收；当前还有另一项已确认需求：' + sourceOf(plan.sessionId).text + '。请继续处理当前需求，旧回执不代表新需求已完成。' : null
+        const wantsConclude = Boolean(completion && handoff === 'deliver' && !continuation && !pendingMessages(plan.sessionId).length)
+        if (wantsConclude && typeof exec.concludeTurn !== 'function') throw new Error('DSH 未提供 concludeTurn，不能保证验收后自动结束')
         invalidateCompletion(plan)
         task.pendingAcceptance = acceptedReview
         try { await save() }
         catch (error) { if (task.pendingAcceptance === acceptedReview) delete task.pendingAcceptance; throw error }
-        const proposed = { ...plan, tasks: plan.tasks.map(item => item.pendingAcceptance ? { ...item, status: 'accepted', review: item.pendingAcceptance } : item) }
-        const completion = buildCompletion(proposed)
         stagedResults.set(exec, {
           async commit() {
             if (task.status !== 'review' || task.pendingAcceptance !== acceptedReview || plan.cancelled) return
@@ -2649,10 +2661,18 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
             remember(plan, 'task.acceptance_rejected', '验收未通过实际工具管线确认，尚未生成完成回执', task)
             await save()
           } })
-        const continuation = completion && sourceOf(plan.sessionId)?.messageId && sourceOf(plan.sessionId).messageId !== plan.source?.messageId
-          ? '旧需求计划已验收；当前还有另一项已确认需求：' + sourceOf(plan.sessionId).text + '。请继续处理当前需求，旧回执不代表新需求已完成。' : null
-        if (completion && !continuation && !pendingMessages(plan.sessionId).length) exec.concludeTurn()
-        return { status: planStatus(proposed), task: clone(proposed.tasks.find(item => item.id === task.id)), completion, ...(continuation ? { continuation } : {}) }
+        if (wantsConclude) exec.concludeTurn()
+        const nextStep = completion && !wantsConclude
+          ? (continuation ?? '本阶段计划已验收并生成回执，回合未结束。请继续本需求剩余步骤；若本轮已完成，请基于回执用自然、亲和的中文向用户总结核心结论、关键风险与建议下一步，不要原样复述内部验收术语。')
+          : undefined
+        return {
+          status: planStatus(proposed),
+          task: clone(proposed.tasks.find(item => item.id === task.id)),
+          completion,
+          ...(completion ? { handoff: wantsConclude ? 'deliver' : 'continue' } : {}),
+          ...(continuation ? { continuation } : {}),
+          ...(nextStep && !continuation ? { nextStep } : {}),
+        }
       }
       closeIssues(); task.review = acceptedReview; task.status = 'accepted'
       remember(plan, 'task.accepted', '主 Agent 已逐条验收通过', task, { findings: task.review.findings })
@@ -3180,10 +3200,12 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     await save(); const failure = await pump(); if (failure) throw failure
     return { audit: clone(task.audit) }
   })
-  routeTool('delegation_review', '主控逐条评审。findings 填验证给出的 criterionId、finding 和 evidence ref。accept 需要验证与独立审查通过；最后验收生成回执，向聊天交付结果后结束。delivery.summary 填简短说明；用户要求直接看正文时，用 delivery.inlineFiles 指定本计划 outputs 中的文件，由程序展示已验收内容。rework 须给具体问题及证据。', {
+  routeTool('delegation_review', '主控逐条评审。findings 填验证给出的 criterionId、finding 和 evidence ref。accept 需要验证与独立审查通过；最后验收生成回执并默认把控制权交还主控（handoff:"continue"），由主控继续后续步骤或用自然亲和的中文向用户总结结论与下一步。仅在需要程序直出大段文件正文（delivery.inlineFiles）或显式指定 delivery.handoff:"deliver" 时才自动结束回合。rework 须给具体问题及证据。', {
     taskId: string, verdict: { type: 'string', enum: ['accept', 'rework'] }, feedback: string, concernsResolution: string, issueIds: array(string),
     inputIds: array(string), additionalCriteria: array(string),
-    delivery: object({ summary: { type: 'string', description: '面向用户的简短交付说明，最多 2000 字。' },
+    delivery: object({
+      handoff: { type: 'string', enum: ['continue', 'deliver'], description: '验收完成后的交接方式：默认 continue（不结束回合，由主控继续下游工作或做自然语言总结）；传 inlineFiles 或显式传 deliver 时由程序直接交付并结束回合。' },
+      summary: { type: 'string', description: '面向用户的简短交付说明，最多 2000 字。' },
       inlineFiles: array({ type: 'string', description: '用户要求直接阅读的正文文件，只能引用本计划 outputs。' }) }),
     issues: array({ ...object({ criterion: { type: 'integer', description: '旧格式，从 0 开始；优先使用 criterionId。' }, criterionId: { type: 'string', description: '验证结果提供的标准编号，例如 C1。' }, severity: { type: 'string', enum: ['critical', 'important', 'minor'] }, finding: string, evidence: array(string) }), required: ['severity', 'finding', 'evidence'] }),
     resolutions: { ...array({ ...object({ id: string, status: { type: 'string', enum: ['ADDRESSED'] }, evidence: array(string) }), required: ['id', 'status', 'evidence'] }),

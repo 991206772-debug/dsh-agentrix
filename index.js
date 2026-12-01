@@ -37,9 +37,9 @@ const MAX_BODY_BYTES = 64 * 1024
 const DISCIPLINE = [
   "委派后主控规划验收、worker执行。complexity看未决难点；显式填reviewPolicy/reviewReason按风险审查。审查用分发者模型，delegation_models查模型。",
   "delegation_verify后delegation_review按criterionId/ref验收。标准限用户要求及必要验证；重要问题返工，minor记录，复查不扩围。",
-  "delegation_decide的relation:new/continue/update/question。补充先答复；变更用inputIds/additionalCriteria steer原代理，答复acknowledge。修改失败须修复并核对原产物。",
-  "有进展不停、不换代理；按nextAction等通知。交report，长调查/阻塞记checkpoint。",
-  "stop须取消理由；delivery填summary/inlineFiles，正文限outputs；交付后结束。",
+  "relation:new/continue/update/question；补充先答复，变更steer原代理，答复acknowledge。修改失败须修复并核对原产物。",
+  "有进展不停不换代理；按nextAction等通知。交report，长调查/阻塞记checkpoint。",
+  "stop须理由；验收默认continue由主控总结或继续，传inlineFiles/deliver才结束。对用户只讲结论、风险与建议，勿念内部术语。",
 ].join('\n')
 
 function discipline(config) {

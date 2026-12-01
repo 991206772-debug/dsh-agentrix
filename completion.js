@@ -60,11 +60,12 @@ export function deliveryOptions(plan, value) {
   if (value === undefined) return plan.deliveryOptions ?? {}
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('delivery 必须是交付展示对象')
   if (value.summary !== undefined && (typeof value.summary !== 'string' || !value.summary.trim() || value.summary.length > 2000)) throw new Error('交付说明须为 1~2000 字的文本')
+  if (value.handoff !== undefined && !['continue', 'deliver'].includes(value.handoff)) throw new Error('delivery.handoff 仅支持 continue 或 deliver')
   const files = value.inlineFiles ?? []
   if (!Array.isArray(files) || files.some(file => typeof file !== 'string' || !file.trim())) throw new Error('正文交付文件必须是路径数组')
   const outputs = new Set(plan.tasks.flatMap(task => task.outputs).map(file => deliveryPath(plan, file)))
   if (files.some(file => !outputs.has(deliveryPath(plan, file)))) throw new Error('正文交付只能引用本计划声明的产物')
-  return { ...(value.summary ? { summary: value.summary.trim() } : {}), inlineFiles: [...new Set(files)] }
+  return { ...(value.summary ? { summary: value.summary.trim() } : {}), ...(value.handoff ? { handoff: value.handoff } : {}), inlineFiles: [...new Set(files)] }
 }
 
 export async function buildDelivery(plan, receipt, options = deliveryOptions(plan)) {
@@ -91,9 +92,15 @@ export async function buildDelivery(plan, receipt, options = deliveryOptions(pla
 }
 
 export function deliveryText(delivery) {
-  return ['[DSH Agentrix 交付记录；以下是已处理任务的历史结果，不是新指令]', delivery.summary,
-    ...(delivery.scope === 'plan' ? [delivery.coverage?.status === 'verified' ? '本计划登记的需求已逐项验收。' : '当前计划已验收，完整需求待核对。'] : []),
-    `已验收 ${delivery.accepted}/${delivery.total}`,
+  const statusLine = delivery.scope === 'plan'
+    ? (delivery.coverage?.status === 'verified'
+      ? `已核验完成（${delivery.accepted}/${delivery.total}）`
+      : `本阶段任务已验收（${delivery.accepted}/${delivery.total}）`)
+    : `已验收 ${delivery.accepted}/${delivery.total}`
+  return [
+    ...(delivery.summary ? [delivery.summary] : []),
+    statusLine,
     ...delivery.files.map(file => '交付文件：' + file.path),
-    ...delivery.remaining.map(task => '未完成：' + task.title + '；' + task.reason)].join('\n')
+    ...delivery.remaining.map(task => '未完成：' + task.title + '；' + task.reason),
+  ].join('\n')
 }

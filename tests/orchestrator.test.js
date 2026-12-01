@@ -2153,7 +2153,7 @@ test('the final accepted tool result creates an authoritative receipt and conclu
   await waitFor(() => f.snapshot().tasks[0].status === 'review')
   assert.equal(f.snapshot().completion, null)
   const evidence = await f.execute('delegation_verify', { taskId: 'a', checkIndex: 0 })
-  const result = await f.execute('delegation_review', { taskId: 'a', verdict: 'accept', findings: [{ criterion: 0, finding: '实际读取符合要求', evidence: [evidence.callId] }] })
+  const result = await f.execute('delegation_review', { taskId: 'a', verdict: 'accept', delivery: { handoff: 'deliver' }, findings: [{ criterion: 0, finding: '实际读取符合要求', evidence: [evidence.callId] }] })
   const receipt = f.snapshot().completion
   assert.equal(receipt.outcome, 'completed')
   assert.equal(receipt.accepted, 1)
@@ -4838,4 +4838,86 @@ test('final requirement coverage cannot verify an earlier accepted output that h
   }] })
   assert.equal(f.snapshot().completion.coverage.status, 'verified')
   assert.equal(f.pending.length, 2, 'refreshing evidence must not create another executor')
+})
+
+test('default acceptance hands control back to coordinator without concluding turn and anchors delivery to final reply', async () => {
+  const f = await fixture({ autoConclude: true, async beforeResult(exec) {
+    if (exec.name === 'delegation_review') {
+      exec.agent.session.append('assistant/message', { turn: 1, step: 1,
+        message: { id: 'review-step', role: 'assistant', source: { kind: 'model', provider: 'local', model: 'parent' },
+          content: [{ type: 'text', text: '正在核对取证结果。' }, { type: 'tool-call', id: exec.callId, name: exec.name, arguments: JSON.stringify(exec.arguments) }] } })
+      exec.agent.session.append('tool/call', { turn: 1, step: 1, callId: exec.callId, name: exec.name, arguments: JSON.stringify(exec.arguments) })
+    }
+  } })
+  await f.plan([card('research')])
+  await f.execute('delegation_run')
+  await f.report(0, { status: 'DONE', summary: '调研完成', report: '已产出规则草稿' })
+  await waitFor(() => f.snapshot().tasks[0].status === 'review')
+  const proof = await f.execute('delegation_verify', { taskId: 'research' })
+  const res = await f.execute('delegation_review', {
+    taskId: 'research',
+    verdict: 'accept',
+    findings: [{ criterionId: 'C1', finding: '内容完整', evidence: [proof.results[0].ref] }],
+  })
+  assert.equal(res.completion.outcome, 'completed')
+  assert.equal(res.handoff, 'continue')
+  assert.match(res.nextStep, /自然、亲和的中文/)
+  assert.equal(f.conclusions.includes(f.parent.id), false, 'default continue handoff must not conclude coordinator turn')
+
+  // Coordinator writes a natural final response in the same turn before ending
+  f.parent.session.append('assistant/message', { turn: 1, step: 2,
+    message: { id: 'final-reply', role: 'assistant', source: { kind: 'model', provider: 'local', model: 'parent' },
+      content: [{ type: 'text', text: '已为你核实清楚规则，接下来我们可以直接对齐口径。' }] } })
+  const finalSeq = f.parent.session.snapshotEvents().at(-1).seq
+  await f.endTurn()
+
+  const delivery = f.snapshot().delivery
+  assert.equal(delivery.status, 'delivered')
+  assert.equal(delivery.anchorSeq, finalSeq, 'delivery anchorSeq must refresh to the coordinator final reply')
+  const presented = f.parent.session.appended.find(event => event.type === 'deliverables/presented')
+  assert.ok(presented)
+  assert.doesNotMatch(presented.data.summary, /以下是已处理任务的历史结果，不是新指令/)
+  assert.equal(f.snapshot().recovery.used, 0)
+})
+
+test('invalid delivery handoff option is rejected', async () => {
+  const f = await fixture()
+  await f.plan([card('a')])
+  await f.execute('delegation_run')
+  await f.complete(0, { stopReason: 'completed', output: [] })
+  const proof = await f.execute('delegation_verify', { taskId: 'a' })
+  await assert.rejects(
+    f.execute('delegation_review', {
+      taskId: 'a',
+      verdict: 'accept',
+      delivery: { handoff: 'invalid' },
+      findings: [{ criterionId: 'C1', finding: 'ok', evidence: [proof.results[0].ref] }],
+    }),
+    /handoff/,
+  )
+})
+
+test('continue after accepted plan allows smooth transition from delegate to direct mode with reason', async () => {
+  const f = await fixture()
+  await f.plan([card('a')])
+  await f.execute('delegation_run')
+  await f.complete(0, { stopReason: 'completed', output: [] })
+  const proof = await f.execute('delegation_verify', { taskId: 'a' })
+  await f.execute('delegation_review', {
+    taskId: 'a',
+    verdict: 'accept',
+    findings: [{ criterionId: 'C1', finding: 'ok', evidence: [proof.results[0].ref] }],
+  })
+  assert.equal(f.snapshot().status, 'accepted')
+
+  f.emit('session/event', f.parent, { type: 'user/message', data: { id: 'follow-continue', source: { kind: 'user' }, content: '没问题，继续' } })
+  await f.execute('delegation_decide', {
+    messageId: 'follow-continue',
+    relation: 'continue',
+    mode: 'direct',
+    reason: '前序取证已验收，进入主控写 PRD 阶段',
+  })
+  const ctx = f.engine.requestContext(f.parent.id)
+  assert.equal(ctx.decision.mode, 'direct')
+  assert.equal(ctx.messageResolution.relation, 'continue')
 })
