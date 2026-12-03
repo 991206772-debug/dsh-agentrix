@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { startSupervision, observeTool } from '../supervision.js'
+import { startSupervision, observeTool, observeUsage } from '../supervision.js'
 
 function fixture() {
   const task = { attempts: 1 }
@@ -24,6 +24,17 @@ test('identical successful tool observations trigger one advisory with exact evi
   assert.equal(f.task.supervision.lastProgressAt, firstProgress, 'a duplicate successful command is activity rather than new evidence')
   for (let i = 0; i < 10; i++) assert.equal(f.observe('pwsh', { command: 'count' }, '119'), null)
   assert.equal(f.task.supervision.used, 0)
+})
+
+test('legacy negative shell exits are failed evidence and cached writes count as input', () => {
+  const { task } = fixture()
+  observeTool(task, { name: 'pwsh', callId: 'negative' }, {
+    isError: false, content: [{ type: 'text', text: '[exit code: -1]' }],
+  }, 110)
+  assert.equal(task.supervision.evidence[0].failed, true)
+  observeUsage(task, { seq: 1, data: { usage: { inputTokens: 5, cacheReadTokens: 10, cacheWriteTokens: 12 } } }, 120)
+  assert.equal(task.supervision.metrics.inputTokens, 27)
+  assert.equal(task.supervision.metrics.contextTokens, 27)
 })
 
 test('alternating repeated observations are detected while duplicate delivery is ignored', () => {

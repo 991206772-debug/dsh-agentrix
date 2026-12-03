@@ -478,7 +478,7 @@ try {
   await until(() => routes.has('/dsh-delegation-first/api/state'), 'plugin routes')
   await state()
   let configStatus
-  await routes.get('/dsh-delegation-first/api/config')({ method: 'POST', async *[Symbol.asyncIterator]() {
+  await routes.get('/dsh-delegation-first/api/config')({ method: 'POST', headers: { 'content-type': 'application/json' }, async *[Symbol.asyncIterator]() {
     // Missing-decision recovery applies only to modes with an explicit operation gate.
     yield Buffer.from(JSON.stringify({ ...(strictMode ? { mode: 'strict' } : decisionRecovery ? { mode: 'fixed', threshold: 20 } : {}),
       models: { worker: { provider: 'scripted', model: 'low-worker' }, reviewer: { provider: 'scripted', model: 'high-reviewer' } } }))

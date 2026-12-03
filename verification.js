@@ -15,6 +15,11 @@ export function evidenceKind(tool) {
 
 export const isShell = tool => tool === 'pwsh' || tool === 'bash'
 export const commandActive = command => ['running', 'stopping'].includes(command?.status)
+export const reportedExitCode = (result, text) => {
+  const value = result.value?.exitCode
+  if (Number.isSafeInteger(value)) return value
+  return Number(text.match(/\[exit code: (-?\d+)\]/)?.[1] ?? 0)
+}
 
 export function foregroundOutcome(result) {
   const value = result.value, exitCode = Number.isSafeInteger(value?.exitCode) ? value.exitCode : null

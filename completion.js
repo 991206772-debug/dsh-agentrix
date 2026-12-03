@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { open } from 'node:fs/promises'
 import path from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 import { requirementCoverage } from './requirements.js'
 
 export const RECOVERY_LIMIT = 2
@@ -81,7 +82,10 @@ export async function buildDelivery(plan, receipt, options = deliveryOptions(pla
         // Bound only the inline preview; the complete file and task remain available.
         const buffer = Buffer.alloc(128 * 1024 + 1), { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
         if (buffer.subarray(0, bytesRead).includes(0)) throw new Error('该文件不是可直接展示的文本')
-        documents.push({ path: selected.path, label: selected.label, content: buffer.subarray(0, Math.min(bytesRead, 128 * 1024)).toString('utf8'), truncated: bytesRead > 128 * 1024 })
+        const truncated = bytesRead > 128 * 1024
+        const preview = buffer.subarray(0, Math.min(bytesRead, 128 * 1024))
+        const content = truncated ? new StringDecoder('utf8').write(preview) : preview.toString('utf8')
+        documents.push({ path: selected.path, label: selected.label, content, truncated })
       } finally { await handle.close() }
     } catch (error) { documents.push({ path: selected.path, label: selected.label, content: '', error: error.message }) }
   }

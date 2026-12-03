@@ -81,6 +81,9 @@ window.__ModuleLoader__.load({
       'table.cumulative': '本次载入后累计 {count} 次', 'table.since': '统计起点',
       'last.managed-plan': '等待任务验收', 'last.delegate-first': '需要先委派',
       'last.threshold': '本轮操作额度已用尽', 'last.managed-dispatch': '请从任务卡派发',
+      'last.coordination': '当前协作步骤受限', 'last.decision': '需要先登记执行判断',
+      'state.wrongSession': '返回的记录与当前会话不一致。请重新读取。',
+      'state.missingTasks': '返回的数据缺少任务记录。请重新加载“DSH Agentrix”插件后重试。',
       'table.last': '最近一次策略拦截',
       'role.coordinator': '主控',
       'role.worker': 'worker',
@@ -152,6 +155,9 @@ window.__ModuleLoader__.load({
       'table.cumulative': '{count} since loading', 'table.since': 'Counted since',
       'last.managed-plan': 'Awaiting task acceptance', 'last.delegate-first': 'Delegation required',
       'last.threshold': 'Turn operation budget reached', 'last.managed-dispatch': 'Use task-card dispatch',
+      'last.coordination': 'Coordination action blocked', 'last.decision': 'Execution decision required',
+      'state.wrongSession': 'The response belongs to another conversation. Refresh to try again.',
+      'state.missingTasks': 'The response is missing task records. Reload DSH Agentrix and try again.',
       'table.last': 'Latest policy interception',
       'role.coordinator': 'coordinator',
       'role.worker': 'worker',
@@ -251,15 +257,15 @@ window.__ModuleLoader__.load({
     }
 
     const getConfig = signal => getJson('dsh-delegation-first/api/config', signal)
-    const getState = async (signal, sessionId) => {
+    const getState = async (signal, sessionId, t) => {
       const data = await getJson('dsh-delegation-first/api/state?sessionId=' + encodeURIComponent(sessionId), signal)
       // An already-running Host may still return the older global response after the client reloads.
       const legacyHost = !Object.hasOwn(data, 'sessionId')
       if (!legacyHost && data.sessionId !== sessionId) {
-        throw new Error('返回的记录与当前会话不一致，已停止显示。请重新读取。')
+        throw new Error(t('state.wrongSession'))
       }
       if (!Array.isArray(data.plans) || !Array.isArray(data.sessions)) {
-        throw new Error('返回的数据缺少任务记录。请重新加载“DSH Agentrix”插件后重试。')
+        throw new Error(t('state.missingTasks'))
       }
       return { ...data, sessionId, legacyHost,
         plans: data.plans.filter(plan => plan.sessionId === sessionId),
@@ -837,6 +843,7 @@ window.__ModuleLoader__.load({
       'cfg.limitsHint': '设置并发、返工、启动次数和运行时间提醒。时间与调用次数仅提醒，不中断原代理。',
       'cfg.diagnosticsHint': '只读。展示当前生效值的来源与各配置项的生效时机，避免“改了没反应”的误判。',
       'cfg.fields': '{count} 项', 'cfg.readonly': '只读', 'cfg.default': '默认 {value}', 'cfg.integer': '必须是 {min}–{max} 的整数', 'cfg.range': '{min}–{max} 的整数',
+      'cfg.policyLocked': '模式与预算已锁定',
       'cfg.budgetContext': '固定模式必填 · 自动模式由主控判断',
       'cfg.maxParallelRange': '跨会话共享', 'cfg.maxAttemptsRange': '首次计入', 'cfg.maxActivationsRange': '执行与审查计入',
       'cfg.notePolicy': '生效说明', 'cfg.noteLimits': '不随保存变化', 'cfg.noteModels': '生效说明', 'cfg.noteDiagnostics': '验收不在这里',
@@ -858,7 +865,8 @@ window.__ModuleLoader__.load({
       'cfg.saveEffect': '保存后按各项生效时机应用', 'cfg.saveHint': '已保存。当前策略与后续派单使用新配置，运行中的任务保持不变。',
       'cfg.conflict': '配置已在别处更新', 'cfg.conflictHint': '编辑期间配置发生变化，草稿已保留。请核对差异，再决定如何处理。',
       'cfg.diff': '查看差异', 'cfg.server': '用服务器值覆盖', 'cfg.keep': '保留我的修改', 'cfg.base': '开始编辑时', 'cfg.latest': '最新配置', 'cfg.mine': '我的草稿', 'cfg.field': '配置项',
-      'cfg.locked': '由环境变量 DSH_DELEGATION_FIRST 锁定，面板只读。该变量固定模式与预算，执行限制和模型仍从本机文件读取。修改变量并重启 Harness 后生效。',
+      'cfg.locked': '环境变量 DSH_DELEGATION_FIRST 固定了模式与预算。执行限制和模型可在这里保存。',
+      'cfg.lockedLegacy': '设置面板由 DSH_DELEGATION_FIRST 锁定。修改环境变量后重启 Harness。',
       'cfg.source': '配置来源', 'cfg.file': '本机文件', 'cfg.env': '环境变量', 'cfg.defaults': '内置默认值', 'cfg.sourceLoading': '正在读取来源',
       'cfg.lockState': '锁定状态', 'cfg.unlocked': '未锁定', 'cfg.activeMode': '当前生效模式', 'cfg.savedAt': '最近保存', 'cfg.unknown': '未记录', 'cfg.unset': '未设置',
       'cfg.catalog': '已配置 {services} 个服务 · {models} 个模型', 'cfg.emptyTitle': '暂无可用模型',
@@ -875,6 +883,7 @@ window.__ModuleLoader__.load({
       'cfg.policyHint': 'Auto lets the coordinator decide; strict delegates all tool work; fixed uses a direct-call budget. Changes apply to the next tool call without resetting counts.',
       'cfg.limitsHint': 'Limit concurrency, attempts and task duration. First attempts count; concurrency is shared across conversations.', 'cfg.diagnosticsHint': 'Read-only sources and effective times. Draft edits apply only after saving.',
       'cfg.fields': '{count} fields', 'cfg.readonly': 'Read only', 'cfg.default': 'Default {value}', 'cfg.integer': 'Must be an integer from {min} to {max}', 'cfg.range': 'Integer from {min} to {max}',
+      'cfg.policyLocked': 'Mode and budget are locked',
       'cfg.budgetContext': 'Required in fixed mode; automatic routing is advisory.',
       'cfg.maxParallelRange': 'Shared across conversations', 'cfg.maxAttemptsRange': 'Includes the first attempt', 'cfg.maxActivationsRange': 'Includes initial dispatch and rework',
       'cfg.notePolicy': 'Effective time', 'cfg.noteLimits': 'Kept unchanged', 'cfg.noteModels': 'Effective time', 'cfg.noteDiagnostics': 'Acceptance lives in the conversation',
@@ -889,13 +898,15 @@ window.__ModuleLoader__.load({
       'cfg.loading': 'Reading configuration…', 'cfg.loadTitle': 'Configuration is unavailable', 'cfg.loadHint': 'Check that DSH is running, then retry. Saving is unavailable until configuration is loaded.', 'cfg.retry': 'Retry loading', 'cfg.loadDetails': 'Error details', 'cfg.stale': 'Refresh failed. The last configuration and your draft are retained.',
       'cfg.invalid': '{count} fields need correction', 'cfg.dirty': 'Unsaved changes', 'cfg.dirtyHint': 'Your draft is not saved. The previous configuration remains active; switching tabs retains edits.', 'cfg.clean': 'Configuration is up to date', 'cfg.discard': 'Discard changes', 'cfg.saveUnavailable': 'Saving unavailable', 'cfg.poll': 'Refreshes every 3 seconds', 'cfg.saveEffect': 'Each setting follows its effective time', 'cfg.saveHint': 'Saved. New policy and subsequent dispatches use the new settings. Running tasks are unchanged.',
       'cfg.conflict': 'Configuration changed elsewhere', 'cfg.conflictHint': 'Your draft is retained. Review the differences before resolving this change.', 'cfg.diff': 'Compare changes', 'cfg.server': 'Use latest settings', 'cfg.keep': 'Keep my edits', 'cfg.base': 'When editing began', 'cfg.latest': 'Latest settings', 'cfg.mine': 'My draft', 'cfg.field': 'Setting',
-      'cfg.locked': 'DSH_DELEGATION_FIRST locks this page. It pins the mode and budget; resource limits and models still come from the local file. Change the variable and restart Harness to unlock.',
+      'cfg.locked': 'DSH_DELEGATION_FIRST pins the mode and budget. You can still save execution limits and models here.',
+      'cfg.lockedLegacy': 'This host makes all settings read-only while DSH_DELEGATION_FIRST is set.',
       'cfg.source': 'Configuration source', 'cfg.file': 'Local file', 'cfg.env': 'Environment', 'cfg.defaults': 'Built-in defaults', 'cfg.sourceLoading': 'Reading source', 'cfg.lockState': 'Lock state', 'cfg.unlocked': 'Unlocked', 'cfg.activeMode': 'Effective mode', 'cfg.savedAt': 'Last saved', 'cfg.unknown': 'Not recorded', 'cfg.unset': 'Not set',
       'cfg.catalog': '{services} configured services · {models} models', 'cfg.emptyTitle': 'No configured models', 'cfg.emptyHint': 'Configure a service in DSH settings, then refresh. Choose an execution model; review may follow the coordinator.', 'cfg.modelImpact': 'Child tasks cannot start', 'cfg.chooseModel': 'Choose a model', 'cfg.modelDraft': 'The selected model is unavailable. Choose another in Child models. Saved settings remain active until you save.',
       'cfg.when': 'Effective time', 'cfg.explanation': 'Details', 'cfg.policyTiming': 'Mode / operation budget', 'cfg.dispatchTiming': 'Concurrency / task attempts', 'cfg.activationTiming': 'Plan activation limit', 'cfg.taskTiming': 'Elapsed-time reminder / child model', 'cfg.restart': 'Restart Harness',
       'cfg.policyExplanation': 'Next tool call; turn counts are retained', 'cfg.dispatchExplanation': 'Subsequent dispatch and rework; running tasks continue', 'cfg.activationExplanation': 'Existing plans retain their original limit', 'cfg.taskExplanation': 'Running timers and models are unchanged', 'cfg.envExplanation': 'Read-only page; save requests return 409',
     })
     const MODEL_ROLES = ['worker']
+    const legacyConfigLock = config => Boolean(config?.locked && config.gateLockScope !== 'policy')
     const modelRoutes = config => ({ worker: config?.models && Object.hasOwn(config.models, 'worker') ? config.models.worker : config?.models?.routine ?? null, reviewer: null })
     const draftOf = config => ({ mode: config?.mode ?? 'auto', threshold: config?.threshold ?? 2,
       maxParallel: config?.maxParallel ?? config?.defaults?.maxParallel ?? 2, maxAttempts: config?.maxAttempts ?? config?.defaults?.maxAttempts ?? 2,
@@ -908,7 +919,7 @@ window.__ModuleLoader__.load({
     function configErrors(t, config, draft) {
       const errors = {}
       for (const key of CONFIG_NUMBERS) {
-        if (key === 'threshold' && !['auto', 'fixed'].includes(draft.mode)) continue
+        if (key === 'threshold' && (config?.locked || !['auto', 'fixed'].includes(draft.mode))) continue
         const range = configRange(config, key), value = draft[key]
         if (!Number.isInteger(value) || value < range.min || value > range.max) errors[key] = `${configLabel(t, key)}：${fill(t('cfg.integer'), range)}`
       }
@@ -1057,7 +1068,7 @@ window.__ModuleLoader__.load({
     const EMPTY_CHAT_RESULT = { sessionId: null, data: null, error: '', loading: true, updatedAt: null, connection: 'polling' }
 
     /** All progress surfaces share one snapshot, event stream and fallback timer per visible session. */
-    function createChatProgress() {
+    function createChatProgress(t) {
       const sessions = new Map()
       const publish = entry => { for (const notify of entry.listeners) notify(entry.result) }
       const clearTimer = entry => { window.clearInterval(entry.timer); entry.timer = null; entry.interval = null }
@@ -1088,7 +1099,7 @@ window.__ModuleLoader__.load({
         entry.dirty = false
         const controller = new AbortController(); entry.controller = controller
         try {
-          const data = await getState(AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]), entry.sessionId)
+          const data = await getState(AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]), entry.sessionId, t)
           if (controller.signal.aborted || sessions.get(entry.sessionId) !== entry) return
           entry.result = { ...entry.result, data, error: '', errorStatus: null, loading: false, updatedAt: Date.now() }
           const plan = currentPlanOf(data, entry.sessionId)
@@ -1159,10 +1170,10 @@ window.__ModuleLoader__.load({
     function latestChatReply(snapshot) {
       const order = snapshot?.timeline?.turnOrder
       if (Array.isArray(order) && snapshot.locations?.getTurn && snapshot.nodes?.get) {
-        const keys = order.length ? snapshot.locations.getTurn(order.at(-1)) : []
+        const keys = order.length ? snapshot.locations.getTurn(order.at(-1)) ?? [] : []
         for (let index = keys.length - 1; index >= 0; index--) {
           const node = snapshot.nodes.get(keys[index])
-          if (node?.kind === 'turn-tail') return node.data.closing?.finalNode ?? { seq: node.data.seq }
+          if (node?.kind === 'turn-tail' && node.data) return node.data.closing?.finalNode ?? { seq: node.data.seq }
         }
         return {}
       }
@@ -1172,23 +1183,7 @@ window.__ModuleLoader__.load({
         .reduce((latest, node) => !latest || node.seq > latest.seq ? node : latest, null)
     }
 
-    /** Keep the inline card on the latest assistant reply only. */
-    function useLatestAssistant(useChat, messageId) {
-      if (typeof useChat !== 'function' || !messageId) return true
-      try {
-        return useChat(snapshot => {
-          const latest = latestChatReply(snapshot)
-          return latest === null || String(latest.messageId ?? '') === String(messageId)
-        })
-      } catch {
-        return true
-      }
-    }
-
-    function useLatestTail(useChat, seq) {
-      if (typeof useChat !== 'function' || !Number.isFinite(seq)) return false
-      try { return useChat(snapshot => latestChatReply(snapshot)?.seq === seq) } catch { return false }
-    }
+    const useNoChat = selector => selector(undefined)
 
     function chatStatusKey(plan) {
       if (planCoveragePending(plan?.completion)) return 'plan_completed'
@@ -1220,8 +1215,11 @@ window.__ModuleLoader__.load({
 .ddf-chat-summary-text { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 `
 
-    function ChatProgressAction({ t, sessionId, messageId, useChat, openView, progress }) {
-      const latest = useLatestAssistant(useChat, messageId)
+    function ChatProgressAction({ t, sessionId, messageId, useChat = useNoChat, openView, progress }) {
+      const latest = useChat(snapshot => {
+        const reply = latestChatReply(snapshot)
+        return !messageId || reply === null || String(reply.messageId ?? '') === String(messageId)
+      })
       const result = useChatProgress(progress, sessionId, latest, messageId)
 
       if (!latest || !sessionId) return null
@@ -1524,98 +1522,176 @@ window.__ModuleLoader__.load({
 `
 
     const ACCEPTANCE_STYLES = `
-.ddf-acc-eyebrow { display:flex; align-items:center; gap:8px; font-size:11px; letter-spacing:.08em; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); }
-.ddf-acc-readonly { padding:0 6px; border:1px solid var(--ddf-focus-line,var(--dsw-alias-border-l1,#e5e6eb)); border-radius:4px; letter-spacing:0; background:var(--ddf-focus-surface,var(--dsw-alias-bg-layer-1,#fff)); }
-.ddf-acc-badge { display:inline-flex; align-items:center; gap:6px; flex:0 0 auto; margin-top:2px; padding:2px 9px; border-radius:999px; border:1px solid transparent; font-size:11px; font-weight:500; white-space:nowrap; }
-.ddf-acc-badge i { width:6px; height:6px; border-radius:50%; background:currentColor; }
-.ddf-acc-badge[data-tone="blue"],.ddf-acc-chip[data-tone="blue"],.ddf-acc-pill[data-tone="blue"] { color:var(--dsw-alias-state-business-primary,#1664ff); background:color-mix(in srgb,currentColor 9%,var(--ddf-focus-surface,#fff)); border-color:color-mix(in srgb,currentColor 26%,transparent); }
-.ddf-acc-badge[data-tone="green"],.ddf-acc-chip[data-tone="green"],.ddf-acc-pill[data-tone="green"] { color:var(--ddf-board-success,var(--dsw-alias-state-success-primary,#128a45)); background:color-mix(in srgb,currentColor 9%,var(--ddf-focus-surface,#fff)); border-color:color-mix(in srgb,currentColor 26%,transparent); }
-.ddf-acc-badge[data-tone="amber"],.ddf-acc-chip[data-tone="amber"],.ddf-acc-pill[data-tone="amber"] { color:var(--ddf-board-warning,#a35a00); background:color-mix(in srgb,currentColor 9%,var(--ddf-focus-surface,#fff)); border-color:color-mix(in srgb,currentColor 26%,transparent); }
-.ddf-acc-badge[data-tone="red"],.ddf-acc-chip[data-tone="red"],.ddf-acc-pill[data-tone="red"] { color:var(--ddf-board-error,var(--dsw-alias-state-danger-primary,#d14343)); background:color-mix(in srgb,currentColor 9%,var(--ddf-focus-surface,#fff)); border-color:color-mix(in srgb,currentColor 26%,transparent); }
-.ddf-acc-badge[data-tone="gray"],.ddf-acc-chip[data-tone="gray"],.ddf-acc-pill[data-tone="gray"] { color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); background:var(--ddf-focus-canvas,#f2f3f5); border-color:var(--ddf-focus-line,var(--dsw-alias-border-l1,#e5e6eb)); }
-.ddf-acc-conclusion { margin-top:14px; padding:14px 16px 12px; border:1px solid var(--ddf-focus-line,var(--dsw-alias-border-l1,#e5e6eb)); border-left:3px solid var(--ddf-acc-line,#c9cdd4); border-radius:10px; background:var(--ddf-focus-surface,var(--dsw-alias-bg-layer-1,#fff)); }
-.ddf-acc-conclusion[data-tone="blue"] { --ddf-acc-line:var(--dsw-alias-state-business-primary,#1664ff); --ddf-acc-fg:#1664ff; }
-.ddf-acc-conclusion[data-tone="green"] { --ddf-acc-line:var(--ddf-board-success,#1f9d55); --ddf-acc-fg:#128a45; }
-.ddf-acc-conclusion[data-tone="amber"] { --ddf-acc-line:#d97706; --ddf-acc-fg:#a35a00; }
-.ddf-acc-conclusion[data-tone="red"] { --ddf-acc-line:var(--ddf-board-error,#d14343); --ddf-acc-fg:#d14343; }
-.ddf-acc-head { display:flex; gap:14px; justify-content:space-between; align-items:flex-start; }
-.ddf-acc-title { display:flex; align-items:center; flex-wrap:wrap; gap:8px; font-size:15px; font-weight:600; }
-.ddf-acc-icon { flex:0 0 auto; width:20px; height:20px; border-radius:50%; display:grid; place-items:center; font-size:11px; line-height:1; color:var(--ddf-acc-fg,#646a73); background:color-mix(in srgb,var(--ddf-acc-fg,#646a73) 9%,var(--ddf-focus-surface,#fff)); border:1px solid var(--ddf-acc-line,#e5e6eb); }
-.ddf-acc-sub { font-size:12px; font-weight:400; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); }
-.ddf-acc-line { margin:6px 0 0; font-size:12.5px; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); }
-.ddf-acc-receipt { flex:0 0 auto; font-size:11px; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); border:1px solid var(--ddf-focus-line,var(--dsw-alias-border-l1,#e5e6eb)); background:var(--ddf-focus-surface,#fff); border-radius:999px; padding:2px 9px; white-space:nowrap; }
-.ddf-acc-chips { display:flex; flex-wrap:wrap; gap:6px; margin-top:11px; }
-.ddf-acc-chip { font-size:11px; padding:1px 8px; border-radius:999px; border:1px solid transparent; white-space:nowrap; }
-.ddf-acc-grid { display:grid; grid-template-columns:1fr 1fr; gap:12px 20px; margin-top:13px; }
+.ddf-acc-eyebrow { display:flex; align-items:center; gap:.5rem; font-size:.75rem; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#6b7280)); }
+.ddf-acc-readonly { padding:.0625rem .4375rem; border:1px solid var(--ddf-focus-line,var(--dsw-alias-border-l1,#e5e6eb)); border-radius:.25rem; font-size:.75rem; line-height:1.25; background:var(--ddf-focus-surface,var(--dsw-alias-bg-layer-1,#fff)); color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#6b7280)); }
+.ddf-acc-live-dot { display:inline-block; width:.375rem; height:.375rem; border-radius:50%; background:var(--ddf-board-success,#4ade80); margin-inline-end:.25rem; vertical-align:middle; }
+.ddf-acc-more-menu[popover] { position:fixed; inset:auto; box-sizing:border-box; margin:0; padding:.3125rem; min-inline-size:min(11rem,calc(100vw - 24px)); max-inline-size:calc(100vw - 24px); border:1px solid var(--ddf-focus-line-strong,var(--dsw-alias-border-l1,#e5e6eb)); border-radius:.5rem; background:var(--ddf-focus-elevated,var(--dsw-alias-bg-layer-1,#fff)); color:var(--ddf-focus-ink,var(--dsw-alias-label-primary,#1f2329)); box-shadow:0 10px 28px color-mix(in oklab,#000 28%,transparent); }
+.ddf-acc-more-item { display:flex; align-items:center; justify-content:space-between; gap:.75rem; inline-size:100%; padding:.4375rem .625rem; border:0; border-radius:.375rem; background:transparent; color:inherit; font:inherit; font-size:.8125rem; text-align:start; cursor:pointer; }
+.ddf-acc-more-item:hover:not(:disabled) { background:var(--ddf-focus-hover); }
+.ddf-acc-more-item:disabled { opacity:.45; cursor:not-allowed; }
+.ddf-acc-badge,.ddf-acc-chip,.ddf-acc-pill { display:inline-flex; align-items:center; gap:.3125rem; flex:0 0 auto; padding:.125rem .5rem; border-radius:999px; border:1px solid transparent; font-size:.75rem; font-weight:500; white-space:nowrap; }
+.ddf-acc-badge i,.ddf-acc-chip i { width:.375rem; height:.375rem; border-radius:50%; background:currentColor; }
+.ddf-acc-badge[data-tone="blue"],.ddf-acc-chip[data-tone="blue"],.ddf-acc-pill[data-tone="blue"] { color:var(--ddf-focus-blue,var(--dsw-alias-state-business-primary,#1664ff)); background:color-mix(in oklab,currentColor 12%,var(--ddf-focus-surface,#fff)); border-color:color-mix(in oklab,currentColor 28%,transparent); }
+.ddf-acc-badge[data-tone="green"],.ddf-acc-chip[data-tone="green"],.ddf-acc-pill[data-tone="green"] { color:var(--ddf-board-success,var(--dsw-alias-state-success-primary,#128a45)); background:color-mix(in oklab,currentColor 12%,var(--ddf-focus-surface,#fff)); border-color:color-mix(in oklab,currentColor 28%,transparent); }
+.ddf-acc-badge[data-tone="amber"],.ddf-acc-chip[data-tone="amber"],.ddf-acc-pill[data-tone="amber"] { color:var(--ddf-board-warning,#b45309); background:color-mix(in oklab,currentColor 12%,var(--ddf-focus-surface,#fff)); border-color:color-mix(in oklab,currentColor 28%,transparent); }
+.ddf-acc-badge[data-tone="red"],.ddf-acc-chip[data-tone="red"],.ddf-acc-pill[data-tone="red"] { color:var(--ddf-board-error,var(--dsw-alias-state-danger-primary,#d14343)); background:color-mix(in oklab,currentColor 12%,var(--ddf-focus-surface,#fff)); border-color:color-mix(in oklab,currentColor 28%,transparent); }
+.ddf-acc-badge[data-tone="gray"],.ddf-acc-chip[data-tone="gray"],.ddf-acc-pill[data-tone="gray"] { color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#6b7280)); background:var(--ddf-focus-elevated,var(--dsw-alias-bg-layer-2,#f2f4f7)); border-color:var(--ddf-focus-line,var(--dsw-alias-border-l1,#e5e6eb)); }
+.ddf-acc-conclusion { margin-top:1rem; padding:1rem 1.125rem; border:1px solid var(--ddf-focus-line,var(--dsw-alias-border-l1,#e5e6eb)); border-inline-start:3px solid var(--ddf-acc-line,var(--ddf-focus-muted,#9ca3af)); border-radius:.625rem; background:var(--ddf-focus-surface,var(--dsw-alias-bg-layer-1,#fff)); }
+.ddf-acc-conclusion[data-tone="blue"] { --ddf-acc-line:var(--ddf-focus-blue,var(--dsw-alias-state-business-primary,#1664ff)); --ddf-acc-fg:var(--ddf-focus-blue,var(--dsw-alias-state-business-primary,#1664ff)); }
+.ddf-acc-conclusion[data-tone="green"] { --ddf-acc-line:var(--ddf-board-success,#128a45); --ddf-acc-fg:var(--ddf-board-success,#128a45); }
+.ddf-acc-conclusion[data-tone="amber"] { --ddf-acc-line:var(--ddf-board-warning,#b45309); --ddf-acc-fg:var(--ddf-board-warning,#b45309); }
+.ddf-acc-conclusion[data-tone="red"] { --ddf-acc-line:var(--ddf-board-error,#d14343); --ddf-acc-fg:var(--ddf-board-error,#d14343); }
+.ddf-acc-head { display:flex; gap:.75rem 1rem; justify-content:space-between; align-items:flex-start; }
+.ddf-acc-title { display:flex; align-items:center; flex-wrap:wrap; gap:.5rem; font-size:.9375rem; font-weight:600; color:var(--ddf-focus-ink,var(--dsw-alias-label-primary,#1f2329)); }
+.ddf-acc-icon { flex:0 0 auto; width:1.375rem; height:1.375rem; border-radius:50%; display:grid; place-items:center; font-size:.75rem; font-weight:700; line-height:1; color:var(--ddf-acc-fg,var(--ddf-focus-muted,#646a73)); background:color-mix(in oklab,var(--ddf-acc-fg,var(--ddf-focus-muted,#646a73)) 14%,var(--ddf-focus-surface,#fff)); border:1px solid color-mix(in oklab,var(--ddf-acc-line,var(--ddf-focus-line,#e5e6eb)) 42%,transparent); }
+.ddf-acc-sub { font-size:.75rem; font-weight:400; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); font-variant-numeric:tabular-nums; }
+.ddf-acc-line { margin:.5rem 0 0; font-size:.8125rem; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); }
+.ddf-acc-receipt { flex:0 0 auto; font-size:.75rem; font-variant-numeric:tabular-nums; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); border:1px solid var(--ddf-focus-line,var(--dsw-alias-border-l1,#e5e6eb)); background:var(--ddf-focus-canvas,#f6f7f9); border-radius:999px; padding:.1875rem .5625rem; white-space:nowrap; }
+.ddf-acc-chips { display:flex; flex-wrap:wrap; gap:.375rem; margin-top:.75rem; }
+.ddf-acc-metrics { display:flex; flex-wrap:wrap; gap:.5rem; margin-top:.875rem; }
+.ddf-acc-metric { display:inline-flex; align-items:center; gap:.375rem; min-block-size:1.875rem; padding:.25rem .6875rem; border-radius:.4375rem; border:1px solid var(--ddf-focus-line,var(--dsw-alias-border-l1,#e5e6eb)); background:var(--ddf-focus-canvas,#f6f7f9); color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); font:inherit; font-size:.75rem; font-variant-numeric:tabular-nums; cursor:pointer; }
+.ddf-acc-metric:hover { background:var(--ddf-focus-elevated,#f2f4f7); border-color:var(--ddf-focus-line-strong,#d0d5dd); color:var(--ddf-focus-ink,#1f2329); }
+.ddf-acc-metric strong { color:var(--ddf-focus-ink,#1f2329); font-weight:600; }
+.ddf-acc-metric-dot { width:.4375rem; height:.4375rem; border-radius:50%; background:var(--ddf-focus-muted); flex:none; }
+.ddf-acc-metric-dot[data-tone="green"] { background:var(--ddf-board-success,#128a45); }
+.ddf-acc-metric-dot[data-tone="amber"] { background:var(--ddf-board-warning,#b45309); }
+.ddf-acc-metric-dot[data-tone="blue"] { background:var(--ddf-focus-blue,#1664ff); }
+.ddf-acc-metric-dot[data-tone="red"] { background:var(--ddf-board-error,#d14343); }
+.ddf-acc-metric-arrow { color:var(--ddf-focus-muted); font-size:.75rem; }
+.ddf-acc-grid { display:grid; grid-template-columns:1fr 1fr; gap:.75rem 1.25rem; margin-top:.875rem; }
 .ddf-acc-grid[data-single="true"] { grid-template-columns:1fr; }
-.ddf-acc-label { font-size:11px; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); margin:0 0 5px; }
-.ddf-acc-file { display:flex; align-items:center; gap:8px; padding:5px 0; border-bottom:1px dashed var(--ddf-focus-line,#eef0f3); }
-.ddf-acc-file:last-child { border-bottom:0; }
-.ddf-acc-file code { overflow-wrap:anywhere; }
-.ddf-acc-mini { border:0; background:transparent; color:var(--dsw-alias-state-business-primary,#1664ff); font-size:11px; cursor:pointer; white-space:nowrap; }
+.ddf-acc-label { font-size:.75rem; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); margin:0 0 .375rem; font-weight:500; }
 .ddf-acc-ev,.ddf-acc-list { list-style:none; margin:0; padding:0; }
-.ddf-acc-ev li,.ddf-acc-list li { display:flex; gap:8px; padding:5px 0; border-bottom:1px dashed var(--ddf-focus-line,#eef0f3); font-size:12px; }
+.ddf-acc-ev li,.ddf-acc-list li { display:flex; gap:.5rem; padding:.375rem 0; border-bottom:1px solid var(--ddf-focus-hairline,var(--ddf-focus-line,#eef0f3)); font-size:.8125rem; }
 .ddf-acc-ev li:last-child,.ddf-acc-list li:last-child { border-bottom:0; }
 .ddf-acc-ok { color:var(--ddf-board-success,#128a45); font-weight:700; flex:0 0 auto; }
 .ddf-acc-bad { color:var(--ddf-board-error,#d14343); font-weight:700; flex:0 0 auto; }
-.ddf-acc-list .d { color:var(--ddf-board-warning,#a35a00); font-weight:700; flex:0 0 auto; }
-.ddf-acc-ev-name { min-width:0; flex:1; overflow-wrap:anywhere; }
-.ddf-acc-ev-meta { color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); font-size:11px; white-space:nowrap; }
-.ddf-acc-kv { display:flex; gap:10px; font-size:12px; padding:3px 0; }
-.ddf-acc-kv .k { flex:0 0 84px; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); }
-.ddf-acc-kv .v { min-width:0; overflow-wrap:anywhere; }
-.ddf-acc-next { margin-top:13px; padding-top:10px; border-top:1px solid var(--ddf-focus-line,#eef0f3); font-size:12px; }
-.ddf-acc-next b { margin-right:8px; font-weight:600; }
-.ddf-acc-foot { margin:8px 0 0; font-size:11px; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); }
+.ddf-acc-list .d { color:var(--ddf-board-warning,#b45309); font-weight:700; flex:0 0 auto; }
+.ddf-acc-kv { display:flex; gap:.625rem; font-size:.8125rem; padding:.25rem 0; border-bottom:1px solid var(--ddf-focus-hairline,transparent); }
+.ddf-acc-kv:last-child { border-bottom:0; }
+.ddf-acc-kv .k { flex:0 0 5.75rem; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); }
+.ddf-acc-kv .v { min-width:0; overflow-wrap:anywhere; font-variant-numeric:tabular-nums; }
+.ddf-acc-next { margin-top:.875rem; padding-top:.75rem; border-top:1px solid var(--ddf-focus-hairline,var(--ddf-focus-line,#eef0f3)); font-size:.8125rem; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); }
+.ddf-acc-next b { margin-right:.5rem; font-weight:600; color:var(--ddf-focus-ink,var(--dsw-alias-label-primary,#1f2329)); }
+.ddf-acc-foot { margin:.5rem 0 0; font-size:.75rem; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); }
 .ddf-acc-primary { background:var(--dsw-alias-state-business-primary,#1664ff)!important; border-color:var(--dsw-alias-state-business-primary,#1664ff)!important; color:#fff!important; font-weight:500; }
-.ddf-acc-fold { margin-top:12px; background:var(--ddf-focus-surface,var(--dsw-alias-bg-layer-1,#fff)); border:1px solid var(--ddf-focus-line,var(--dsw-alias-border-l1,#e5e6eb)); border-radius:10px; overflow:hidden; }
-.ddf-acc-fold>summary { list-style:none; display:flex; align-items:center; gap:10px; padding:11px 16px; cursor:pointer; font-size:13px; font-weight:600; }
-.ddf-acc-fold>summary::-webkit-details-marker { display:none; }
-.ddf-acc-fold-title { flex:0 0 auto; }
-.ddf-acc-fold-meta { font-weight:400; font-size:11px; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.ddf-acc-chev { flex:0 0 auto; margin-left:auto; width:7px; height:7px; border-right:1.5px solid #86909c; border-bottom:1.5px solid #86909c; transform:rotate(45deg); }
-.ddf-acc-fold[open]>summary .ddf-acc-chev { transform:rotate(-135deg); }
-.ddf-acc-fold-body { padding:2px 16px 14px; border-top:1px solid var(--ddf-focus-line,#eef0f3); }
-.ddf-acc-muted { margin-top:10px; padding:9px 12px; border-radius:8px; background:var(--ddf-focus-canvas,#fafbfc); font-size:12px; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); }
-.ddf-acc-task { margin-top:10px; border:1px solid var(--ddf-focus-line,#eef0f3); border-radius:8px; overflow:hidden; }
-.ddf-acc-task>summary { list-style:none; cursor:pointer; }
-.ddf-acc-task>summary::-webkit-details-marker { display:none; }
-.ddf-acc-task-head { display:flex; align-items:center; gap:8px; padding:10px 12px; font-size:12.5px; font-weight:600; }
-.ddf-acc-task-chev { flex:0 0 auto; margin-left:4px; width:11px; height:11px; border-right:2px solid #86909c; border-bottom:2px solid #86909c; transform:rotate(45deg); transition:transform .15s; }
-.ddf-acc-task[open]>summary .ddf-acc-task-chev { transform:rotate(-135deg); }
-.ddf-acc-task-body { padding:2px 12px 12px; border-top:1px solid var(--ddf-focus-line,#eef0f3); }
-.ddf-acc-dot { width:7px; height:7px; border-radius:50%; background:#c9cdd4; flex:0 0 auto; }
+/* 分段切换（Segmented Control，区别于宿主顶部 Tab） */
+.ddf-acc-seg-wrap { margin-top:1.125rem; display:flex; align-items:center; justify-content:space-between; gap:.75rem; flex-wrap:wrap; }
+.ddf-acc-seg { display:inline-flex; align-items:center; gap:.25rem; padding:.25rem; border-radius:.5625rem; background:var(--ddf-focus-surface,var(--dsw-alias-bg-layer-1,#fff)); border:1px solid var(--ddf-focus-line,var(--dsw-alias-border-l1,#e5e6eb)); overflow-x:auto; max-inline-size:100%; scrollbar-width:none; }
+.ddf-acc-seg::-webkit-scrollbar { display:none; }
+.ddf-acc-seg-tab { position:relative; display:inline-flex; align-items:center; gap:.375rem; flex:none; min-block-size:2rem; padding:.3125rem .75rem; border:0; border-radius:.375rem; background:transparent; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); font:inherit; font-size:.8125rem; font-weight:500; cursor:pointer; white-space:nowrap; }
+.ddf-acc-seg-tab:hover { color:var(--ddf-focus-ink); background:var(--ddf-focus-hover); }
+.ddf-acc-seg-tab[aria-selected="true"] { background:var(--ddf-focus-elevated,#f2f4f7); color:var(--ddf-focus-ink); box-shadow:inset 0 0 0 1px var(--ddf-focus-line-strong,var(--ddf-focus-line,#e5e6eb)); }
+.ddf-acc-seg-tab[aria-selected="true"]::after { content:""; position:absolute; inset-inline:.625rem; inset-block-end:.125rem; border-block-end:2px solid var(--ddf-focus-blue,var(--dsw-alias-state-business-primary,#1664ff)); border-radius:1px; }
+.ddf-acc-seg-count { font-size:.75rem; font-variant-numeric:tabular-nums; padding:0 .375rem; border-radius:999px; background:var(--ddf-focus-hover); color:var(--ddf-focus-muted); }
+.ddf-acc-seg-tab[aria-selected="true"] .ddf-acc-seg-count { color:var(--ddf-focus-ink); }
+.ddf-acc-tabpanel { margin-top:.875rem; }
+.ddf-acc-card { background:var(--ddf-focus-surface,var(--dsw-alias-bg-layer-1,#fff)); border:1px solid var(--ddf-focus-line,var(--dsw-alias-border-l1,#e5e6eb)); border-radius:.625rem; overflow:hidden; }
+.ddf-acc-card+.ddf-acc-card { margin-top:.75rem; }
+/* 折叠块（原生 details + 紧贴标题左侧 chevron + 平滑高度过渡） */
+.ddf-acc-task,.ddf-acc-disclosure { margin-top:.625rem; border:1px solid var(--ddf-focus-line,var(--dsw-alias-border-l1,#e5e6eb)); border-radius:.625rem; background:var(--ddf-focus-surface,var(--dsw-alias-bg-layer-1,#fff)); overflow:hidden; }
+.ddf-acc-task:first-child,.ddf-acc-disclosure:first-child { margin-top:0; }
+.ddf-acc-task>summary,.ddf-acc-disclosure>summary { list-style:none; cursor:pointer; }
+.ddf-acc-task>summary::-webkit-details-marker,.ddf-acc-disclosure>summary::-webkit-details-marker { display:none; }
+.ddf-acc-task-head { display:flex; align-items:center; gap:.5rem; padding:.75rem 1rem; font-size:.875rem; font-weight:600; }
+.ddf-acc-task-head:hover,.ddf-acc-disclosure>summary:hover { background:var(--ddf-focus-hover); }
+.ddf-acc-task-chev { flex:none; width:.5rem; height:.5rem; border-right:1.75px solid var(--ddf-focus-muted,#86909c); border-bottom:1.75px solid var(--ddf-focus-muted,#86909c); transform:rotate(-45deg); transition:transform .16s ease; margin-inline:.125rem .25rem; }
+.ddf-acc-task[open]>summary .ddf-acc-task-chev,.ddf-acc-disclosure[open]>summary .ddf-acc-task-chev { transform:rotate(45deg); }
+@media (prefers-reduced-motion:reduce) { .ddf-acc-task-chev { transition:none; } }
+.ddf-acc-task::details-content,.ddf-acc-disclosure::details-content { interpolate-size:allow-keywords; overflow:clip; contain:layout; }
+.ddf-acc-task:not([open])::details-content,.ddf-acc-disclosure:not([open])::details-content { block-size:0; }
+@media (prefers-reduced-motion:no-preference) {
+ .ddf-acc-task::details-content,.ddf-acc-disclosure::details-content { transition:block-size .2s ease,content-visibility .2s ease; transition-behavior:allow-discrete; }
+}
+.ddf-acc-task-body { padding:.125rem 1rem .875rem; border-top:1px solid var(--ddf-focus-hairline,var(--ddf-focus-line,#eef0f3)); }
+.ddf-acc-dot { width:.4375rem; height:.4375rem; border-radius:50%; background:var(--ddf-focus-muted); flex:0 0 auto; }
 .ddf-acc-dot[data-tone="green"] { background:var(--ddf-board-success,#1f9d55); }
-.ddf-acc-dot[data-tone="blue"] { background:var(--dsw-alias-state-business-primary,#1664ff); }
-.ddf-acc-dot[data-tone="amber"] { background:#d97706; }
+.ddf-acc-dot[data-tone="blue"] { background:var(--ddf-focus-blue,#1664ff); }
+.ddf-acc-dot[data-tone="amber"] { background:var(--ddf-board-warning,#d97706); }
 .ddf-acc-dot[data-tone="red"] { background:var(--ddf-board-error,#d14343); }
-.ddf-acc-pill { font-size:10.5px; padding:1px 7px; border-radius:999px; border:1px solid transparent; white-space:nowrap; }
-.ddf-acc-task-meta { margin-left:auto; font-weight:400; font-size:11px; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); text-align:right; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.ddf-acc-criteria { border-collapse:collapse; font-size:11.5px; margin:8px 0 0; width:100%; }
-.ddf-acc-criteria th { text-align:left; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); font-weight:400; padding:6px 8px; border-bottom:1px solid var(--ddf-focus-line,#eef0f3); font-size:11px; }
-.ddf-acc-criteria td { padding:7px 8px; border-bottom:1px dashed var(--ddf-focus-line,#eef0f3); vertical-align:top; overflow-wrap:anywhere; }
+.ddf-acc-pill { font-size:.75rem; padding:.125rem .5rem; border-radius:999px; border:1px solid transparent; white-space:nowrap; }
+.ddf-acc-task-meta { margin-left:auto; font-weight:400; font-size:.75rem; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); text-align:right; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ddf-acc-criteria { border-collapse:collapse; table-layout:fixed; font-size:.8125rem; margin:.5rem 0 0; width:100%; }
+.ddf-acc-criteria th { text-align:left; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); font-weight:500; padding:.4375rem .5rem .4375rem 0; border-bottom:1px solid var(--ddf-focus-line,#eef0f3); font-size:.75rem; }
+.ddf-acc-criteria td { padding:.5rem .5rem .5rem 0; border-bottom:1px solid var(--ddf-focus-hairline,var(--ddf-focus-line,#eef0f3)); vertical-align:top; overflow-wrap:anywhere; }
+.ddf-acc-criteria th:first-child,.ddf-acc-criteria td:first-child { width:38%; }
+.ddf-acc-criteria th:nth-child(2),.ddf-acc-criteria td:nth-child(2) { width:48%; }
+.ddf-acc-criteria th:last-child,.ddf-acc-criteria td:last-child { width:14%; text-align:end; padding-inline-end:0; }
+.ddf-acc-criteria tr:last-child td { border-bottom:0; }
 .ddf-acc-result-ok { color:var(--ddf-board-success,#128a45); font-weight:600; white-space:nowrap; }
 .ddf-acc-result-bad { color:var(--ddf-board-error,#d14343); font-weight:600; white-space:nowrap; }
-.ddf-acc-result-wait { color:var(--ddf-board-warning,#a35a00); font-weight:600; white-space:nowrap; }
-.ddf-acc-result-run { color:var(--dsw-alias-state-business-primary,#1664ff); font-weight:600; white-space:nowrap; }
+.ddf-acc-result-wait { color:var(--ddf-board-warning,#b45309); font-weight:600; white-space:nowrap; }
+.ddf-acc-result-run { color:var(--ddf-focus-blue,#1664ff); font-weight:600; white-space:nowrap; }
 .ddf-acc-result- { color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); white-space:nowrap; }
-.ddf-acc-task-foot { margin:8px 0 0; font-size:11px; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); overflow-wrap:anywhere; }
-.ddf-acc-footnote { display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap; margin:14px 0 0; font-size:10.5px; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); }
-/* One content column for the whole page. The sticky header keeps its own
-   gutter; every other block shares the same 880px column from .ddf-acc-body. */
+.ddf-acc-task-foot { margin:.5rem 0 0; font-size:.75rem; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); overflow-wrap:anywhere; }
+/* 需求逐项核对 */
+.ddf-acc-req-list { list-style:none; margin:.375rem 0 0; padding:0; }
+.ddf-acc-req-item { display:flex; align-items:center; gap:.625rem; padding:.5rem 0; border-bottom:1px solid var(--ddf-focus-hairline,var(--ddf-focus-line,#eef0f3)); font-size:.8125rem; }
+.ddf-acc-req-item:last-child { border-bottom:0; padding-bottom:0; }
+.ddf-acc-req-code { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:.75rem; color:var(--ddf-focus-muted); flex:none; }
+.ddf-acc-req-text { flex:1; min-width:0; color:var(--ddf-focus-ink); }
+/* 交付文件工具条、模块分组与尾部保留文件名 */
+.ddf-acc-files-bar { display:flex; flex-wrap:wrap; align-items:center; gap:.5rem; margin-bottom:.75rem; }
+.ddf-acc-search { flex:1 1 13rem; min-width:0; min-block-size:2rem; padding:.375rem .75rem; border-radius:.4375rem; border:1px solid var(--ddf-focus-line,var(--dsw-alias-border-l1,#e5e6eb)); background:var(--ddf-focus-surface,#fff); color:var(--ddf-focus-ink); font:inherit; font-size:.8125rem; }
+.ddf-acc-group-prefix { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:.75rem; font-weight:400; color:var(--ddf-focus-muted); min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.ddf-acc-file-list { list-style:none; margin:.25rem 0 0; padding:0; }
+.ddf-acc-file-row { display:flex; align-items:center; gap:.625rem; min-block-size:2.375rem; padding:.375rem .5rem; border-radius:.375rem; border-bottom:1px solid var(--ddf-focus-hairline,var(--ddf-focus-line,#eef0f3)); }
+.ddf-acc-file-row:last-child { border-bottom:0; }
+.ddf-acc-file-row:hover { background:var(--ddf-focus-hover); }
+.ddf-acc-ext { flex:none; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:.75rem; font-weight:600; min-inline-size:2.625rem; text-align:center; padding:.0625rem .3125rem; border-radius:.25rem; background:var(--ddf-focus-elevated,#f2f4f7); color:var(--ddf-focus-muted); border:1px solid var(--ddf-focus-hairline,transparent); }
+.ddf-acc-ext[data-ext="java"] { color:var(--ddf-board-warning,#b45309); }
+.ddf-acc-ext[data-ext="html"],.ddf-acc-ext[data-ext="vue"] { color:var(--ddf-focus-blue,#1664ff); }
+.ddf-acc-ext[data-ext="sql"] { color:var(--ddf-board-success,#128a45); }
+.ddf-acc-ext[data-ext="xml"] { color:var(--ddf-board-error,#d14343); }
+.ddf-acc-file-main { flex:1; min-width:0; display:flex; align-items:baseline; gap:.625rem; }
+.ddf-acc-file-name { flex:none; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:.8125rem; font-weight:600; color:var(--ddf-focus-ink); white-space:nowrap; }
+.ddf-acc-file-dir { min-width:0; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:.75rem; color:var(--ddf-focus-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.ddf-acc-copy-wrap { flex:none; display:inline-flex; align-items:center; gap:.25rem; }
+.ddf-acc-mini { min-inline-size:1.75rem; min-block-size:1.75rem; padding:.1875rem .5rem; border-radius:.375rem; border:1px solid var(--ddf-focus-line,var(--dsw-alias-border-l1,#e5e6eb)); background:var(--ddf-focus-surface,#fff); color:var(--ddf-focus-muted); font:inherit; font-size:.75rem; cursor:pointer; white-space:nowrap; }
+.ddf-acc-mini:hover { background:var(--ddf-focus-elevated); color:var(--ddf-focus-ink); }
+.ddf-acc-mini[data-copied="true"] { color:var(--ddf-board-success,#128a45); border-color:color-mix(in oklab,var(--ddf-board-success,#128a45) 40%,transparent); }
+@media (hover:hover) {
+ .ddf-acc-file-row .ddf-acc-mini { opacity:0; transition:opacity .12s ease; }
+ .ddf-acc-file-row:hover .ddf-acc-mini,.ddf-acc-file-row:focus-within .ddf-acc-mini,.ddf-acc-file-row .ddf-acc-mini:focus-visible,.ddf-acc-file-row .ddf-acc-mini[data-copied="true"] { opacity:1; }
+}
+/* 验收依据可读列表 */
+.ddf-acc-ev-bar { display:flex; align-items:center; justify-content:space-between; gap:.75rem; padding:.75rem 1rem; border-bottom:1px solid var(--ddf-focus-hairline,var(--ddf-focus-line,#eef0f3)); font-size:.8125rem; color:var(--ddf-focus-muted); flex-wrap:wrap; }
+.ddf-acc-ev-row { display:flex; align-items:flex-start; gap:.75rem; padding:.6875rem 1rem; border-bottom:1px solid var(--ddf-focus-hairline,var(--ddf-focus-line,#eef0f3)); }
+.ddf-acc-ev-row:last-child { border-bottom:0; }
+.ddf-acc-ev-row:hover { background:var(--ddf-focus-hover); }
+.ddf-acc-ev-main { flex:1; min-width:0; }
+.ddf-acc-ev-desc { font-size:.8125rem; color:var(--ddf-focus-ink); overflow-wrap:anywhere; }
+.ddf-acc-ev-sub { margin-top:.125rem; font-size:.75rem; color:var(--ddf-focus-muted); display:flex; flex-wrap:wrap; gap:.25rem .5rem; font-variant-numeric:tabular-nums; }
+.ddf-acc-ev-id { flex:none; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:.75rem; padding:.1875rem .5rem; border-radius:.375rem; border:1px solid var(--ddf-focus-line); background:var(--ddf-focus-canvas); color:var(--ddf-focus-muted); cursor:pointer; max-inline-size:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ddf-acc-ev-id:hover { background:var(--ddf-focus-elevated); color:var(--ddf-focus-ink); }
+/* 过程与回执双栏卡 */
+.ddf-acc-kv-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.75rem; }
+.ddf-acc-kv-box { min-width:0; overflow-wrap:anywhere; background:var(--ddf-focus-surface,var(--dsw-alias-bg-layer-1,#fff)); border:1px solid var(--ddf-focus-line,var(--dsw-alias-border-l1,#e5e6eb)); border-radius:.625rem; padding:.875rem 1rem; }
+.ddf-acc-kv-box h3 { margin:0 0 .5rem; font-size:.8125rem; font-weight:600; color:var(--ddf-focus-ink); }
+.ddf-acc-feed-card { margin-top:.75rem; background:var(--ddf-focus-surface,var(--dsw-alias-bg-layer-1,#fff)); border:1px solid var(--ddf-focus-line,var(--dsw-alias-border-l1,#e5e6eb)); border-radius:.625rem; overflow:hidden; }
+.ddf-acc-feed-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.5rem; padding:.75rem 1rem; border-bottom:1px solid var(--ddf-focus-hairline,var(--ddf-focus-line,#eef0f3)); font-size:.8125rem; color:var(--ddf-focus-muted); }
+.ddf-acc-muted { margin:.5rem 0 0; padding:.625rem .75rem; border-radius:.5rem; background:var(--ddf-focus-canvas,#fafbfc); font-size:.8125rem; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); }
+.ddf-acc-footnote { display:flex; justify-content:space-between; gap:.625rem; flex-wrap:wrap; margin:1.25rem 0 0; padding-top:.875rem; border-top:1px solid var(--ddf-focus-hairline,transparent); font-size:.75rem; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); }
+/* One content column for the whole page. Every block shares the same 880px column. */
 .ddf-focus-board { --ddf-acc-gutter:max(24px,calc((100% - 880px)/2)); }
 .ddf-focus-board>.ddf-acc-body { flex:none; min-width:0; padding:14px var(--ddf-acc-gutter) 24px; }
 .ddf-focus-board>.ddf-acc-body>.ddf-acc-conclusion { margin-top:0; }
 .ddf-focus-board>.ddf-board-load-issue,.ddf-focus-board>.ddf-board-inline-notice { margin-left:var(--ddf-acc-gutter); margin-right:var(--ddf-acc-gutter); }
 .ddf-acc-body>.ddf-focus-context { padding:0; border-bottom:0; }
-.ddf-acc-body .ddf-focus-stats { padding:8px 0; }
 .ddf-acc-body .ddf-focus-notices { padding:0; }
-.ddf-acc-body .ddf-focus-members { padding:12px 0; }
-.ddf-acc-body .ddf-focus-messages { max-width:none; padding:16px 0; }
-.ddf-acc-body .ddf-board-hero { display:block; margin:0 0 10px; padding:0; border:0; background:transparent; }
-.ddf-acc-body .ddf-board-hero .ddf-board-goal { font-size:13px; font-weight:500; }
+.ddf-acc-body .ddf-focus-members { padding:.75rem 1rem; border-bottom:1px solid var(--ddf-focus-hairline,var(--ddf-focus-line)); }
+.ddf-acc-body .ddf-focus-messages { max-width:none; padding:1rem; }
+.ddf-acc-body .ddf-board-hero { display:block; margin:0 0 .625rem; padding:0; border:0; background:transparent; }
+.ddf-acc-body .ddf-board-hero .ddf-board-goal { font-size:.8125rem; font-weight:500; }
+.ddf-acc-tools-row { display:flex; flex-wrap:wrap; align-items:center; gap:.5rem; margin-top:.75rem; }
+.ddf-acc-raw-details { margin-top:.375rem; }
+.ddf-acc-raw-details > summary { cursor:pointer; font-size:.75rem; color:var(--ddf-focus-accent,var(--dsw-alias-brand-primary,#1677ff)); user-select:none; }
+.ddf-acc-raw-pre { margin:.375rem 0 0; padding:.5rem .625rem; border-radius:.375rem; border:1px solid var(--ddf-focus-line,var(--dsw-alias-border-l1,#e5e6eb)); background:var(--ddf-focus-subtle,var(--dsw-alias-bg-layer-2,#f7f8fa)); font:400 .75rem/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; max-block-size:12rem; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; }
+.ddf-acc-copy-notice { font-size:.75rem; color:var(--ddf-board-success,#128a45); }
+.ddf-acc-copy-notice[data-copy-status="failed"] { color:var(--ddf-board-error,#d14343); }
 @container ddf-focus (max-width:900px) { .ddf-focus-board { --ddf-acc-gutter:16px; } }
-@container ddf-focus (max-width:720px) { .ddf-acc-grid { grid-template-columns:1fr; } .ddf-acc-head { flex-direction:column; } .ddf-acc-criteria th:nth-child(2),.ddf-acc-criteria td:nth-child(2) { display:none; } .ddf-acc-task-meta { display:none; } }
+@container ddf-focus (max-width:720px) { .ddf-acc-grid,.ddf-acc-kv-grid { grid-template-columns:1fr; } .ddf-acc-head { flex-direction:column; } .ddf-acc-criteria th:nth-child(2),.ddf-acc-criteria td:nth-child(2) { display:none; } .ddf-acc-criteria th:first-child,.ddf-acc-criteria td:first-child { width:76%; } .ddf-acc-criteria th:last-child,.ddf-acc-criteria td:last-child { width:24%; } .ddf-acc-task-meta { display:none; } .ddf-acc-file-main { flex-direction:column; gap:.125rem; } .ddf-acc-ev-row { flex-direction:column; align-items:flex-start; } }
+@media (forced-colors:active) { .ddf-acc-conclusion,.ddf-acc-card,.ddf-acc-task,.ddf-acc-disclosure,.ddf-acc-seg,.ddf-acc-metric,.ddf-acc-kv-box { border:1px solid ButtonBorder; } .ddf-acc-seg-tab[aria-selected="true"]::after { border-block-end:3px solid Highlight; } }
 `
 
     /** Tone of the single page badge / conclusion card for a view state. */
@@ -1638,6 +1714,47 @@ window.__ModuleLoader__.load({
     const checkTone = state => state === 'passed' ? 'ok' : ['failed', 'timed_out'].includes(state) ? 'bad'
       : ['running', 'stopping'].includes(state) ? 'run' : 'wait'
 
+    /** Distill raw tool output (XML/source, grep dumps, maven logs) into a short human headline + collapsible raw text. */
+    function summarizeCheckOutput(t, tool, rawSummary, state) {
+      const rawText = typeof rawSummary === 'string' ? rawSummary.trim() : ''
+      if (!rawText) return { headline: '', raw: '' }
+      const basenameOf = path => String(path || '').trim().split(/[\\/]/).filter(Boolean).pop() || String(path || '').trim()
+      const pathMatch = rawText.match(/<path>\s*([^<\r\n]+?)\s*<\/path>/i)
+      if (pathMatch && (/<content>|<type>/i.test(rawText) || tool === 'read')) {
+        return { headline: fill(t('acc.summary.readFile'), { file: basenameOf(pathMatch[1]) }), raw: rawText }
+      }
+      const grepMatch = rawText.match(/^Found\s+(\d+)\s+match(?:es)?\b/i)
+      if (grepMatch) {
+        const fileMatch = rawText.match(/(?:^|\s)([^\s:<>"]+\.(?:java|js|ts|jsx|tsx|vue|html|css|sql|xml|json|md|yml|yaml))\b/i)
+        const target = fileMatch ? fill(t('acc.summary.grepTarget'), { file: basenameOf(fileMatch[1]) }) : ''
+        return { headline: fill(t('acc.summary.grepMatches'), { count: grepMatch[1], target }), raw: rawText }
+      }
+      if (/\[INFO\]|Reactor Build Order|BUILD SUCCESS|BUILD FAILURE|mvn\.bat|\bmvn\b/i.test(rawText)) {
+        const modMatch = rawText.match(/Building\s+([^\s\r\n]+(?:\s+[^\s\r\n]+)?)/) || rawText.match(/-pl\s+([^\s\r\n]+)/)
+        const target = modMatch ? ' · ' + modMatch[1].split(',')[0] : ''
+        const label = state === 'passed' ? 'acc.summary.cmdSuccess' : state === 'failed' ? 'acc.summary.cmdFailed' : 'acc.summary.cmdOutput'
+        return { headline: fill(t(label), { target }), raw: rawText }
+      }
+      const singleLine = rawText.replace(/\s+/g, ' ').trim()
+      if (singleLine.length > 120 || /\r?\n/.test(rawText)) {
+        return { headline: singleLine.slice(0, 100) + '…', raw: rawText }
+      }
+      return { headline: singleLine, raw: '' }
+    }
+
+    /** Truncate long coordinator instructions / build logs while keeping full raw text collapsible. */
+    function summarizeLatestMessage(text) {
+      const rawText = typeof text === 'string' ? text.trim() : ''
+      if (!rawText) return { preview: '', raw: '' }
+      const hasLog = /\[INFO\]|Reactor Build Order|\r?\n/.test(rawText)
+      const firstLine = rawText.split(/\r?\n/)[0].trim()
+      if (rawText.length > 120 || hasLog) {
+        const base = firstLine.length > 100 ? firstLine.slice(0, 100) + '…' : firstLine + (rawText.length > firstLine.length ? '…' : '')
+        return { preview: base, raw: rawText }
+      }
+      return { preview: rawText, raw: '' }
+    }
+
     /** "Acceptance criteria → actual verification → result" rows for one task. */
     function acceptanceTaskRows(t, task, plan) {
       const criteria = task.criteria ?? [], checks = task.checks ?? [], findings = task.review?.findings ?? []
@@ -1659,12 +1776,15 @@ window.__ModuleLoader__.load({
           const acceptance = task.acceptance.find(item => item.criterionId === criterionId)
           const bound = (acceptance?.checks ?? []).map(index => checks[index])
           const current = check => check?.result && (!Number.isInteger(check.result.attempt) || check.result.attempt === task.attempts) ? check.result : null
+          const rawOutputs = []
           const verification = bound.map(check => {
             const result = current(check)
             const state = checkState(check, result)
             const label = { wait: 'acc.verify.waiting', passed: 'acc.verify.checkSucceeded', failed: 'acc.verify.checkFailed' }[state] ?? 'acc.result.' + state
+            const summarized = summarizeCheckOutput(t, check?.tool, result?.summary, state)
+            if (summarized.raw) rawOutputs.push(summarized.raw)
             return (check?.tool || t('acc.verify.tool')) + ' · ' + t(label)
-              + (time(result?.at) ? ' · ' + time(result.at) : '') + (result?.summary ? ' · ' + result.summary : '')
+              + (time(result?.at) ? ' · ' + time(result.at) : '') + (summarized.headline ? ' · ' + summarized.headline : '')
           }).join('；') || t('acc.verify.noCheck')
           const states = bound.map(check => checkState(check, current(check)))
           const active = states.find(state => ['running', 'stopping'].includes(state))
@@ -1672,15 +1792,20 @@ window.__ModuleLoader__.load({
           const passed = finding?.status === 'pass' && bound.length > 0 && bound.every(check => current(check)?.passed === true)
           const name = criterionId + ' · ' + (task.requirementIds?.[index] ? task.requirementIds[index] + ' · ' : '') + String(criterion).replace(/^C\d+\s+/, '')
           const verdict = active ?? problem ?? (finding?.status === 'fail' ? 'failed' : passed ? 'passed' : null)
-          return { name, verification, result: t(verdict ? 'acc.result.' + verdict : finding?.status === 'partial' ? 'coverage.partial' : 'acc.result.awaitingAcceptance'),
+          const headline = rawOutputs.length && finding?.finding ? finding.finding + '（' + verification + '）' : verification
+          return { name, verification: headline, rawOutputs, result: t(verdict ? 'acc.result.' + verdict : finding?.status === 'partial' ? 'coverage.partial' : 'acc.result.awaitingAcceptance'),
             cls: checkTone(verdict) }
         }
         const check = checks[index]
         let verification, result, cls
+        const rawOutputs = []
         if (check?.result || check?.command) {
-          verification = (check.tool || t('acc.verify.tool')) + (time(check.result?.at) ? ' · ' + time(check.result.at) : '')
-            + (check.result?.summary ? ' · ' + check.result.summary : '')
           const state = checkState(check)
+          const summarized = summarizeCheckOutput(t, check.tool, check.result?.summary, state)
+          if (summarized.raw) rawOutputs.push(summarized.raw)
+          verification = (check.tool || t('acc.verify.tool')) + (time(check.result?.at) ? ' · ' + time(check.result.at) : '')
+            + (summarized.headline ? ' · ' + summarized.headline : '')
+          if (rawOutputs.length && finding?.finding) verification = finding.finding + '（' + verification + '）'
           result = t('acc.result.' + state)
           cls = checkTone(state)
         } else if (finding) {
@@ -1691,7 +1816,7 @@ window.__ModuleLoader__.load({
         } else {
           const value = fallback(); verification = value.verification; result = value.result; cls = value.cls
         }
-        return { name: /^C\d+\s/.test(String(criterion)) ? String(criterion) : 'C' + (index + 1) + ' ' + criterion, verification, result, cls }
+        return { name: /^C\d+\s/.test(String(criterion)) ? String(criterion) : 'C' + (index + 1) + ' ' + criterion, verification, rawOutputs, result, cls }
       })
     }
 
@@ -1699,19 +1824,25 @@ window.__ModuleLoader__.load({
       return t('coverage.' + (['pass', 'partial', 'pending', 'uncovered'].includes(status) ? status : 'pending'))
     }
 
-    function RequirementCoverage({ t, coverage }) {
+    function RequirementCoverage({ t, coverage, defaultOpen }) {
       if (!coverage?.items?.length) return null
-      return h('details', { className: 'ddf-board-diagnostics', 'data-requirement-coverage': '' },
-        h('summary', null, t('coverage.title') + ' · ' + coverage.passed + '/' + coverage.total),
-        h('ul', { className: 'ddf-acc-list' }, ...coverage.items.map(item => h('li', { key: item.id, 'data-requirement-id': item.id },
-          h('code', null, item.id), ' · ', item.text, ' · ', h('span', null, requirementStatus(t, item.status))))))
+      const toneOf = status => status === 'pass' ? 'green' : ['partial', 'pending'].includes(status) ? 'amber' : 'gray'
+      return h('details', { className: 'ddf-acc-disclosure', 'data-requirement-coverage': '', open: defaultOpen ? true : undefined },
+        h('summary', { className: 'ddf-acc-task-head' },
+          h('span', { className: 'ddf-acc-task-chev', 'aria-hidden': 'true' }),
+          h('span', null, t('coverage.title')),
+          h('span', { className: 'ddf-acc-task-meta' }, coverage.passed + '/' + coverage.total)),
+        h('div', { className: 'ddf-acc-task-body' },
+          h('ul', { className: 'ddf-acc-req-list' }, ...coverage.items.map(item => h('li', { key: item.id, className: 'ddf-acc-req-item', 'data-requirement-id': item.id },
+            h('code', { className: 'ddf-acc-req-code' }, item.id),
+            h('span', { className: 'ddf-acc-req-text' }, item.text),
+            h('span', { className: 'ddf-acc-pill', 'data-tone': toneOf(item.status) }, requirementStatus(t, item.status)))))))
     }
 
     /**
-     * Inline task accordion inside "Tasks and evidence". `open` is only a
-     * default for the first task: React does not re-apply an unchanged prop on
-     * later renders, so a user's manual open/close survives progress refreshes.
-     * The three-column criteria table lives in the collapsed body.
+     * Inline task accordion inside "Tasks & review". `open` is only a default for
+     * the first task: React does not re-apply an unchanged prop on later
+     * renders, so a user's manual open/close survives progress refreshes.
      */
     function AcceptanceTaskCard({ t, task, plan, defaultOpen }) {
       const state = acceptanceTaskState(t, task, plan)
@@ -1729,19 +1860,106 @@ window.__ModuleLoader__.load({
       return h('details', { className: 'ddf-acc-task', 'data-acceptance-task': task.id,
         'data-status': task.status || 'queued', open: defaultOpen ? true : undefined },
         h('summary', { className: 'ddf-acc-task-head' },
+          h('span', { className: 'ddf-acc-task-chev', 'aria-hidden': 'true' }),
           h('span', { className: 'ddf-acc-dot', 'data-tone': state.tone, 'aria-hidden': 'true' }),
           h('strong', null, task.title || task.id),
           h('span', { className: 'ddf-acc-pill', 'data-tone': state.tone }, state.label),
-          h('span', { className: 'ddf-acc-task-meta' }, meta),
-          h('span', { className: 'ddf-acc-task-chev', 'aria-hidden': 'true' })),
+          h('span', { className: 'ddf-acc-task-meta' }, meta)),
         h('div', { className: 'ddf-acc-task-body' },
           h('table', { className: 'ddf-acc-criteria' },
             h('thead', null, h('tr', null, h('th', null, t('acc.criteria')), h('th', null, t('acc.verification')), h('th', null, t('acc.conclusion')))),
             h('tbody', null, ...rows.map((row, index) => h('tr', { key: index },
-              h('td', null, row.name), h('td', null, row.verification),
+              h('td', null, row.name),
+              h('td', null, row.verification, row.rawOutputs?.length ? h('details', { className: 'ddf-acc-raw-details', 'data-raw-output': '' },
+                h('summary', null, t('acc.rawOutput')),
+                h('pre', { className: 'ddf-acc-raw-pre' }, row.rawOutputs.join('\n\n---\n\n'))) : null),
               h('td', null, h('span', { className: 'ddf-acc-result-' + (row.cls || 'wait') }, row.result)))))),
           foot ? h('p', { className: 'ddf-acc-task-foot' }, foot) : null,
           evidence.length ? h('p', { className: 'ddf-acc-task-foot' }, t('acc.task.evidence') + '：' + evidence.join('、')) : null))
+    }
+
+    /** Split a deliverable path without ever breaking the filename across lines. */
+    function splitDeliverablePath(fullPath) {
+      const normalized = String(fullPath || '')
+      const sepIndex = Math.max(normalized.lastIndexOf('/'), normalized.lastIndexOf('\\'))
+      const dir = sepIndex >= 0 ? normalized.slice(0, sepIndex + 1) : ''
+      const name = sepIndex >= 0 ? normalized.slice(sepIndex + 1) : normalized
+      const dot = name.lastIndexOf('.')
+      const ext = dot > 0 && dot < name.length - 1 ? name.slice(dot + 1).toLowerCase() : 'file'
+      const groupKey = dir.replaceAll('\\', '/')
+      return { fullPath: normalized, dir, name, ext, groupKey }
+    }
+
+    /** Extract shared directory prefix across paths in the same module group. */
+    function commonPathPrefix(paths) {
+      if (!paths?.length) return ''
+      const dirs = paths.map(value => {
+        const sep = Math.max(value.lastIndexOf('/'), value.lastIndexOf('\\'))
+        return sep >= 0 ? value.slice(0, sep + 1).split(/(?<=[\\/])/).filter(Boolean) : []
+      })
+      if (!dirs[0]?.length) return ''
+      const prefix = []
+      for (let i = 0; i < dirs[0].length; i++) {
+        const seg = dirs[0][i]
+        if (dirs.every(parts => parts[i] === seg)) prefix.push(seg)
+        else break
+      }
+      return prefix.join('')
+    }
+
+    /** Map raw receipt evidence ids onto human-readable task check / review facts. */
+    function resolveAcceptanceEvidence(t, receipt, tasks = []) {
+      const lookup = new Map()
+      for (const task of tasks) {
+        const taskTitle = task.title || task.id
+        const findingById = new Map()
+        for (const finding of task.review?.findings ?? []) {
+          for (const id of finding.evidence ?? []) if (id) findingById.set(id, finding)
+        }
+        for (const check of task.checks ?? []) {
+          const id = check.result?.callId || check.id
+          if (!id) continue
+          const state = checkState(check)
+          const ok = check.result?.passed !== false && !['failed', 'timed_out'].includes(state)
+          const summarized = summarizeCheckOutput(t, check.tool, check.result?.summary, state)
+          const linkedFinding = findingById.get(id)?.finding
+          const desc = (summarized.raw && linkedFinding ? linkedFinding : summarized.headline)
+            || (check.tool ? check.tool + ' · ' + t(ok ? 'acc.verify.checkSucceeded' : 'acc.verify.checkFailed') : t('acc.evidence.fallback'))
+          const time = Number.isFinite(check.result?.at) ? new Date(check.result.at).toLocaleTimeString() : ''
+          lookup.set(id, { ok, desc, raw: summarized.raw, taskTitle, tool: check.tool || '', time })
+        }
+        for (const finding of task.review?.findings ?? []) {
+          for (const id of finding.evidence ?? []) {
+            if (!id || lookup.has(id)) continue
+            const ok = finding.status !== 'fail'
+            const desc = finding.finding || t('acc.evidence.reviewFallback')
+            lookup.set(id, { ok, desc, raw: '', taskTitle, tool: t('acc.task.worker'), time: '' })
+          }
+        }
+      }
+      const rawIds = receipt?.evidence ?? []
+      return rawIds.map(id => {
+        const matched = lookup.get(id)
+        const short = String(id).replace(/^delegation-check-/, '')
+        const compactId = short.length > 12 ? '#' + short.slice(0, 8) : String(id)
+        return {
+          id: String(id),
+          compactId,
+          ok: matched ? matched.ok : true,
+          desc: matched ? matched.desc : t('acc.evidence.fallback'),
+          raw: matched?.raw || '',
+          taskTitle: matched?.taskTitle || '',
+          tool: matched?.tool || '',
+          time: matched?.time || '',
+        }
+      })
+    }
+
+    /** Collect unique deliverable paths across receipt deliverables and task outputs. */
+    function deliverablePathsOf(receipt, tasks = []) {
+      const fromReceipt = (receipt?.deliverables ?? []).flatMap(item => item.paths ?? [])
+      if (fromReceipt.length) return [...new Set(fromReceipt)]
+      return [...new Set(tasks.filter(task => task.status === 'accepted').flatMap(task => task.outputs ?? []))]
     }
 
     /** One section of the conclusion card: files / evidence / list / key-values. */
@@ -1785,20 +2003,47 @@ window.__ModuleLoader__.load({
       const review = tasks.filter(task => task.status === 'review' && !['queued', 'starting', 'running'].includes(task.audit?.status)).length
       const timeText = value => Number.isFinite(value) ? new Date(value).toLocaleString() : ''
       const receiptLabel = receipt?.id ? fill(t('acc.receiptLabel'), { id: shortId(receipt.id), time: timeText(receipt.at) }) : null
-      const files = (receipt?.deliverables ?? []).flatMap(item => item.paths ?? [])
+      const files = deliverablePathsOf(receipt, tasks)
       const evidence = (receipt?.evidence ?? []).map(id => ({ ok: true, name: id, meta: '' }))
       const unfinished = (receipt?.remaining ?? []).map(item => item.title + ' · ' + (item.reason || t('acc.result.wait')))
       const chips = tasks.map(task => {
         const state = acceptanceTaskState(t, task, plan)
         return { tone: state.tone, label: (task.title || task.id) + ' · ' + state.label }
       })
+      const coverage = plan?.coverage ?? receipt?.coverage
+      const metrics = []
+      if (view === 'running') {
+        metrics.push({ key: 'total', tone: 'blue', label: t('acc.metric.totalTasks'), value: String(tasks.length), targetTab: 'tasks' })
+        if (running > 0) metrics.push({ key: 'running', tone: 'blue', label: t('dock.running'), value: String(running), targetTab: 'tasks' })
+        if (waiting > 0) metrics.push({ key: 'waiting', tone: 'gray', label: t('dock.waiting'), value: String(waiting), targetTab: 'tasks' })
+        metrics.push({ key: 'review', tone: review > 0 ? 'amber' : 'gray', label: t('acc.metric.awaiting'), value: String(review), targetTab: 'tasks' })
+        metrics.push({ key: 'accepted', tone: 'green', label: t('acc.metric.accepted'), value: accepted + ' / ' + tasks.length, targetTab: 'tasks' })
+        if (files.length) metrics.push({ key: 'files', tone: 'blue', label: t('acc.metric.files'), value: String(files.length), targetTab: 'files' })
+      } else if (view === 'completed' || view === 'plan_completed') {
+        const accCount = receipt?.accepted ?? accepted, totCount = receipt?.total ?? tasks.length
+        metrics.push({ key: 'tasks', tone: 'green', label: t('acc.metric.tasks'), value: accCount + ' / ' + totCount, targetTab: 'tasks' })
+        if (coverage?.items?.length) metrics.push({ key: 'coverage', tone: coverage.passed === coverage.total ? 'green' : 'amber', label: t('acc.metric.coverage'), value: coverage.passed + ' / ' + coverage.total, targetTab: 'tasks' })
+        if (files.length) metrics.push({ key: 'files', tone: 'blue', label: t('acc.metric.files'), value: String(files.length), targetTab: 'files' })
+        if (evidence.length) metrics.push({ key: 'evidence', tone: 'green', label: t('acc.metric.evidence'), value: String(evidence.length), targetTab: 'evidence' })
+      } else if (['partial', 'blocked', 'cancelled'].includes(view)) {
+        const unacceptedCount = unfinished.length || tasks.filter(task => task.status !== 'accepted').length
+        if (unacceptedCount > 0) metrics.push({ key: 'unfinished', tone: 'red', label: t('acc.metric.unfinished'), value: String(unacceptedCount), targetTab: 'tasks' })
+        if (tasks.length) metrics.push({ key: 'accepted', tone: accepted > 0 ? 'green' : 'gray', label: t('acc.metric.accepted'), value: (receipt?.accepted ?? accepted) + ' / ' + (receipt?.total ?? tasks.length), targetTab: 'tasks' })
+        if (files.length) metrics.push({ key: 'files', tone: 'blue', label: t('acc.metric.files'), value: String(files.length), targetTab: 'files' })
+        if (evidence.length) metrics.push({ key: 'evidence', tone: 'amber', label: t('acc.metric.evidence'), value: String(evidence.length), targetTab: 'evidence' })
+      } else if (view === 'direct') {
+        const calls = Number.isFinite(execution?.toolCalls) ? execution.toolCalls : Number.isFinite(session?.turnStats?.direct) ? session.turnStats.direct : null
+        metrics.push({ key: 'mode', tone: 'blue', label: t('acc.metric.directMode'), value: 'direct', targetTab: 'process' })
+        if (calls !== null) metrics.push({ key: 'calls', tone: 'green', label: t('acc.metric.calls'), value: fill(t('acc.direct.callsValue'), { count: calls }), targetTab: 'process' })
+        if (execution) metrics.push({ key: 'unresolved', tone: (execution.unresolvedChanges ?? []).length ? 'amber' : 'gray', label: t('acc.metric.unresolved'), value: fill(t('acc.direct.unresolvedValue'), { count: (execution.unresolvedChanges ?? []).length }), targetTab: 'process' })
+      }
       const model = { view, tone: acceptanceViewTone(view), icon: '·', heading: '', sub: '', line: '', receipt: null,
-        chips: null, sections: [], next: '', foot: '', markdown: '' }
+        chips: null, metrics, sections: [], next: '', foot: '', markdown: '' }
       const evidenceSection = { label: t('acc.evidence'), count: evidence.length, kind: 'evidence',
         items: evidence.length ? evidence : [{ ok: true, name: t('acc.noEvidence'), meta: '' }] }
-      if (view === 'empty') Object.assign(model, { icon: '·', heading: t('acc.empty.heading'), line: t('acc.empty.line'), next: t('acc.empty.next'), foot: t('acc.empty.foot') })
-      else if (view === 'pending') Object.assign(model, { icon: '…', heading: t('acc.pending.heading'), line: t('acc.pending.line'), next: t('acc.pending.next'), foot: t('acc.pending.foot') })
-      else if (view === 'unknown') Object.assign(model, { icon: '?', heading: t('acc.unknown.heading'), line: t('acc.unknown.line'), next: t('acc.unknown.next'), foot: t('acc.unknown.foot') })
+      if (view === 'empty') Object.assign(model, { icon: '·', heading: t('acc.empty.heading'), sub: t('acc.badge.empty'), line: t('acc.empty.line'), next: t('acc.empty.next'), foot: t('acc.empty.foot') })
+      else if (view === 'pending') Object.assign(model, { icon: '…', heading: t('acc.pending.heading'), sub: t('acc.badge.pending'), line: t('acc.pending.line'), next: t('acc.pending.next'), foot: t('acc.pending.foot') })
+      else if (view === 'unknown') Object.assign(model, { icon: '?', heading: t('acc.unknown.heading'), sub: t('acc.badge.unknown'), line: t('acc.unknown.line'), next: t('acc.unknown.next'), foot: t('acc.unknown.foot') })
       else if (view === 'direct') {
         Object.assign(model, { tone: 'blue', icon: '→', heading: t('acc.direct.heading'), sub: t('acc.direct.sub'),
           line: t('acc.direct.line'), next: t('acc.direct.next'), foot: t('acc.direct.foot') })
@@ -1848,7 +2093,7 @@ window.__ModuleLoader__.load({
         const unaccepted = tasks.filter(task => task.status !== 'accepted').map(task => (task.title || task.id) + ' · ' + acceptanceTaskState(t, task, plan).label)
         model.sections = [{ label: t('acc.unfinished'), kind: 'list', items: unaccepted.length ? unaccepted : (unfinished.length ? unfinished : [t('acc.result.wait')]) }]
       }
-      // The copy button writes exactly the receipt-backed facts shown above.
+      // The copy button writes the acceptance facts shown above.
       const lines = ['## ' + (model.heading || t('acc.copyHeading'))]
       if (model.sub) lines.push(model.sub)
       if (model.receipt) lines.push(model.receipt)
@@ -1860,7 +2105,6 @@ window.__ModuleLoader__.load({
         else if (section.kind === 'list') for (const item of section.items) lines.push('- ' + item)
         else for (const [key, value] of section.rows ?? []) lines.push('- **' + key + '**：' + value)
       }
-      const coverage = plan?.coverage ?? receipt?.coverage
       if (coverage?.items?.length) {
         lines.push('', '### ' + t('coverage.title') + ' (' + coverage.passed + '/' + coverage.total + ')')
         for (const item of coverage.items) lines.push('- ' + item.id + ' · ' + item.text + ' · ' + requirementStatus(t, item.status))
@@ -1873,16 +2117,25 @@ window.__ModuleLoader__.load({
 
     /**
      * CompletionReceipt is the shared conclusion-card shell (P0). With a
-     * `conclusion` model it renders the L1 card; without one it keeps the
-     * original chat receipt markup, which the notification area still uses.
+     * `conclusion` model it renders the L1 verdict card; without one it keeps
+     * the original chat receipt markup used in notifications and receipt details.
      */
-    function CompletionReceipt({ t, plan, state, conclusion, artifactActions, stats }) {
+    function CompletionReceipt({ t, plan, state, conclusion, artifactActions, onSelectTab }) {
       if (conclusion) {
-        const sections = conclusion.sections ?? []
+        // Keep conclusion card clean: files & evidence live in their own tabs;
+        // only direct summaries and unfinished blockers stay inline here.
+        const sections = (conclusion.sections ?? []).filter(section => !['files', 'evidence'].includes(section.kind))
         const grid = sections.length ? h('div', { className: 'ddf-acc-grid', 'data-single': sections.length === 1 ? 'true' : 'false' },
           ...sections.map((section, index) => h(ConclusionSection, { key: index, t, section, artifactActions }))) : null
         const chips = conclusion.chips?.length ? h('div', { className: 'ddf-acc-chips', 'data-acc-chips': '' },
           ...conclusion.chips.map((chip, index) => h('span', { key: index, className: 'ddf-acc-chip', 'data-tone': chip.tone }, chip.label))) : null
+        const metrics = conclusion.metrics?.length ? h('div', { className: 'ddf-acc-metrics', 'data-acc-metrics': '' },
+          ...conclusion.metrics.map(metric => h('button', { key: metric.key, type: 'button', className: 'ddf-acc-metric',
+            'data-jump-tab': metric.targetTab, onClick: onSelectTab ? () => onSelectTab(metric.targetTab) : undefined },
+            h('span', { className: 'ddf-acc-metric-dot', 'data-tone': metric.tone, 'aria-hidden': 'true' }),
+            h('span', null, metric.label),
+            h('strong', null, metric.value),
+            onSelectTab ? h('span', { className: 'ddf-acc-metric-arrow', 'aria-hidden': 'true' }, '↗') : null))) : null
         return h('section', { className: 'ddf-acc-conclusion', 'data-acceptance-conclusion': conclusion.view, 'data-tone': conclusion.tone, role: 'status' },
           h('div', { className: 'ddf-acc-head' },
             h('div', null,
@@ -1890,7 +2143,7 @@ window.__ModuleLoader__.load({
                 conclusion.sub ? h('span', { className: 'ddf-acc-sub' }, conclusion.sub) : null),
               conclusion.line ? h('p', { className: 'ddf-acc-line' }, conclusion.line) : null),
             conclusion.receipt ? h('span', { className: 'ddf-acc-receipt', 'data-acc-receipt': '' }, conclusion.receipt) : null),
-          chips, stats, grid,
+          chips, metrics, grid,
           h('div', { className: 'ddf-acc-next', 'data-acc-next': '' }, h('b', null, t('view.next')), conclusion.next),
           conclusion.foot ? h('p', { className: 'ddf-acc-foot' }, conclusion.foot) : null)
       }
@@ -2007,7 +2260,6 @@ window.__ModuleLoader__.load({
           onClick: () => openView(VIEW_ID) }, t('view.details')) : null)
     }
 
-    const deliveryMessages = new Map()
     function DeliveryMessage({ t, delivery, openFile }) {
       const failed = delivery.status === 'failed'
       const showResults = delivery.status === 'delivered' || failed
@@ -2031,30 +2283,27 @@ window.__ModuleLoader__.load({
           document.truncated ? h('p', null, t('delivery.preview')) : null)),
         ...(delivery.remaining ?? []).map(task => h('p', { key: task.taskId }, task.title, '：', task.reason)))
     }
-    function ChatIssueNotice({ t, sessionId, seq, useChat, openView, openFile, progress }) {
-      const latest = useLatestTail(useChat, seq)
+    function ChatIssueNotice({ t, sessionId, seq, useChat = useNoChat, openView, openFile, progress }) {
+      const validSeq = Number.isSafeInteger(seq) && seq >= 0
+      const latest = useChat(snapshot => validSeq && latestChatReply(snapshot)?.seq === seq)
       const result = useChatProgress(progress, sessionId, latest, seq)
       const active = (result.data?.plans ?? []).find(plan => plan.sessionId === sessionId && plan.delivery?.anchorSeq === seq)?.delivery
       const [saved, setSaved] = useState(null)
       useEffect(() => {
-        if (!sessionId || !Number.isSafeInteger(seq) || active) return undefined
-        let alive = true
+        if (!sessionId || !validSeq) return undefined
+        const controller = new AbortController()
         const key = sessionId + ':' + seq
-        const load = deliveryMessages.get(key) ?? fetch('/dsh-delegation-first/api/delivery?sessionId=' + encodeURIComponent(sessionId) + '&seq=' + seq)
-          .then(response => response.ok ? response.json() : null).then(body => body?.ok && body.delivery?.sessionId === sessionId && body.delivery.anchorSeq === seq ? body.delivery : null)
-          .catch(() => null)
-        if (!deliveryMessages.has(key)) {
-          if (deliveryMessages.size >= 32) deliveryMessages.delete(deliveryMessages.keys().next().value)
-          deliveryMessages.set(key, load)
-        }
-        load.then(delivery => {
-          if (delivery?.status !== 'delivered') deliveryMessages.delete(key)
-          if (alive) setSaved({ key, delivery })
-        })
-        return () => { alive = false }
-      }, [sessionId, seq, Boolean(active), active?.status])
-      const delivery = active ?? (saved?.key === sessionId + ':' + seq ? saved.delivery : null)
-      if (delivery) return h(DeliveryMessage, { t, delivery, openFile })
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8000)])
+        getJson('dsh-delegation-first/api/delivery?sessionId=' + encodeURIComponent(sessionId) + '&seq=' + seq, signal).then(body => {
+          if (signal.aborted) return
+          const deliveries = Array.isArray(body.deliveries) ? body.deliveries : [body.delivery]
+          setSaved({ key, deliveries: deliveries.filter(item => item?.sessionId === sessionId && item.anchorSeq === seq && item.status !== 'pending') })
+        }).catch(() => {})
+        return () => controller.abort()
+      }, [sessionId, seq, validSeq, active?.receiptId, active?.status])
+      const deliveries = new Map((saved?.key === sessionId + ':' + seq ? saved.deliveries : []).map(item => [item.receiptId, item]))
+      if (active) deliveries.set(active.receiptId, active)
+      if (deliveries.size) return h('div', null, ...[...deliveries.values()].map(delivery => h(DeliveryMessage, { key: delivery.receiptId, t, delivery, openFile })))
       if (!latest || !sessionId) return null
       const plan = currentPlanOf(result.data, sessionId)
       const state = result.data?.sessions?.find(item => item.sessionId === sessionId)
@@ -2065,9 +2314,12 @@ window.__ModuleLoader__.load({
     }
 
     function ChatProgressDock({ t, sessionId, session, progress }) {
-      // The host mounts the input dock while a turn is still running. Its running
-      // transition also refreshes a terminal snapshot when the next turn starts.
-      const result = useChatProgress(progress, sessionId, true, session?.running)
+      const result = useChatProgress(progress, sessionId, true)
+      const previousRun = useRef({ sessionId, running: session?.running })
+      useEffect(() => {
+        if (sessionId && previousRun.current.sessionId === sessionId && !previousRun.current.running && session?.running) progress.refresh(sessionId)
+        previousRun.current = { sessionId, running: session?.running }
+      }, [progress, sessionId, session?.running])
       const [selection, setSelection] = useState({ key: '', tab: 'overview' })
       const dockRef = useRef(null)
       const fitDetails = () => {
@@ -2154,8 +2406,7 @@ window.__ModuleLoader__.load({
         content = h(CoordinatorProgress, { t, state, previousPlan: terminal ? savedPlan : null, error: result.error })
         tone = failures.length ? execution.running ? 'supervision' : 'service' : 'progress'
       }
-      const identity = [sessionId, state?.source?.messageId || plan?.source?.messageId, plan ? plan.createdAt : execution?.startedAt,
-        backendMissing ? 'backend' : missing ? 'unavailable' : plan ? 'plan' : failures.length ? 'change-failed' : 'direct', plan ? '' : failures.map(item => item.callId).join(',')].join(':')
+      const identity = sessionId + ':' + (state?.source?.messageId || plan?.source?.messageId || '')
       if (result.error || result.connection === 'reconnecting') indicators.push({ kind: 'connection', text: t(result.error ? 'direct.stale' : 'sync.reconnecting') })
       const label = [summary, ...indicators.map(item => item.text), t('dock.details')].join('，')
       return h('div', { className: 'ddf-chat-dock', 'data-tone': tone, ref: dockRef }, h('style', null, CHAT_NOTICE_STYLES),
@@ -2373,7 +2624,7 @@ window.__ModuleLoader__.load({
       const canOpen = !compact && typeof openView === 'function'
       return h('section', { className: compact ? 'ddf-chat-task-issue' : 'ddf-chat-notice', 'data-kind': problem.kind,
         role: problem.kind === 'stopped' ? 'status' : 'alert', 'aria-label': heading },
-        h('style', null, CHAT_NOTICE_STYLES),
+        compact ? null : h('style', null, CHAT_NOTICE_STYLES),
         !compact || problem.kind === 'supervision' ? h('strong', { className: 'ddf-chat-notice-heading' }, compact
           ? t(task.supervision.pending.advisory ? 'supervision.inquiry' : 'supervision.waiting') : heading) : null,
         error ? h('p', { className: 'ddf-chat-notice-hint' }, t('view.staleTitle')) : null,
@@ -2689,8 +2940,8 @@ window.__ModuleLoader__.load({
       const source = config?.source
       const sourceLabel = source?.kind === 'env' ? t('cfg.env') : source?.kind === 'defaults' ? t('cfg.defaults') : t('cfg.file')
       const rows = [
-        ['cfg.source', sourceLabel], ['cfg.lockState', config?.locked ? t('cfg.readonly') : t('cfg.unlocked')],
-        ['cfg.activeMode', t('mode.' + config?.mode)], ['Profile', source?.profile ?? '—'],
+        ['cfg.source', sourceLabel], ['cfg.lockState', t(legacyConfigLock(config) ? 'cfg.readonly' : config?.locked ? 'cfg.policyLocked' : 'cfg.unlocked')],
+        ['cfg.activeMode', config?.mode ? t('mode.' + config.mode) : t('cfg.unknown')], ['Profile', source?.profile ?? '—'],
         ['cfg.savedAt', config?.updatedAt ? clockTime(config.updatedAt) : t('cfg.unknown')],
         ['cfg.env', source?.environmentValue || t('cfg.unset')],
       ]
@@ -3322,8 +3573,31 @@ window.__ModuleLoader__.load({
       'acc.receiptRows.id': '回执编号', 'acc.receiptRows.at': '生成时间', 'acc.receiptRows.outcome': '验收结果',
       'acc.receiptRows.evidence': '证据 id', 'acc.receiptRows.deliverables': '交付数', 'acc.receiptRows.cleanup': '清理状态',
       'acc.receiptRows.released': '子代理已全部释放', 'acc.receiptRows.pending': '取消已请求，资源清理未完成',
-      'acc.receiptRows.none': '无', 'acc.footnote': '只读 · 按事件更新当前会话 · 不提供签收或控制',
+      'acc.receiptRows.none': '无', 'acc.footnote': '只读 · 按事件与 3 秒轮询更新当前会话 · 不提供签收或控制',
       'acc.footnoteLinks': '完整过程：Fleet · 整理导出：Share',
+      'acc.moreActions': '更多操作',
+      'acc.tab.tasks': '任务与核对', 'acc.tab.files': '交付文件', 'acc.tab.evidence': '验收依据', 'acc.tab.process': '过程与回执',
+      'acc.tablistLabel': '验收详情切换',
+      'acc.metric.tasks': '任务验收', 'acc.metric.totalTasks': '总任务', 'acc.metric.accepted': '已验收', 'acc.metric.awaiting': '待验收',
+      'acc.metric.unfinished': '未验收', 'acc.metric.coverage': '需求核对', 'acc.metric.files': '交付文件', 'acc.metric.evidence': '验收依据',
+      'acc.metric.directMode': '执行方式', 'acc.metric.calls': '业务操作', 'acc.metric.unresolved': '未解决修改',
+      'acc.files.search': '筛选文件名或路径…', 'acc.files.searchLabel': '筛选交付文件',
+      'acc.files.group': '按模块分组', 'acc.files.flat': '切换为平铺列表',
+      'acc.files.copyAll': '复制全部路径 ({count})', 'acc.files.copiedAll': '已复制全部路径',
+      'acc.files.emptyFilter': '没有匹配的交付文件', 'acc.files.groupOther': '项目根目录 / 其他',
+      'acc.evidence.showFull': '显示完整 ID', 'acc.evidence.hideFull': '收起完整 ID',
+      'acc.evidence.fallback': '程序验收校验记录', 'acc.evidence.summary': '共 {count} 条验证与核对依据（点击右侧编号可复制完整 ID）',
+      'acc.evidence.reviewFallback': '主控或独立审查确认依据', 'acc.evidence.copied': '已复制证据 ID',
+      'acc.process.decisionTitle': '主控判断与执行安排', 'acc.process.receiptTitle': '验收回执与运行诊断',
+      'acc.process.live': '实时更新',
+      'acc.rawOutput': '查看原始输出', 'acc.rawLatest': '展开完整指令',
+      'acc.summary.readFile': '读取并核查文件：{file}',
+      'acc.summary.grepMatches': '检索命中 {count} 处{target}',
+      'acc.summary.grepTarget': '（{file} 等）',
+      'acc.summary.cmdSuccess': '命令执行通过{target}',
+      'acc.summary.cmdFailed': '命令执行失败{target}',
+      'acc.summary.cmdOutput': '命令输出{target}',
+      'acc.receiptRows.evidenceCount': '{count} 条',
     })
     Object.assign(en, {
       'acc.eyebrow': 'This request', 'acc.readonly': 'Read-only',
@@ -3413,6 +3687,29 @@ window.__ModuleLoader__.load({
       'acc.receiptRows.released': 'All child agents released', 'acc.receiptRows.pending': 'Cancellation requested; cleanup incomplete',
       'acc.receiptRows.none': 'None', 'acc.footnote': 'Read-only · updates this conversation on events · no sign-off or control',
       'acc.footnoteLinks': 'Full process: Fleet · Export: Share',
+      'acc.moreActions': 'More actions',
+      'acc.tab.tasks': 'Tasks & review', 'acc.tab.files': 'Deliverables', 'acc.tab.evidence': 'Evidence', 'acc.tab.process': 'Process & receipt',
+      'acc.tablistLabel': 'Acceptance details',
+      'acc.metric.tasks': 'Tasks', 'acc.metric.totalTasks': 'Total tasks', 'acc.metric.accepted': 'Accepted', 'acc.metric.awaiting': 'Awaiting acceptance',
+      'acc.metric.unfinished': 'Unfinished', 'acc.metric.coverage': 'Requirements', 'acc.metric.files': 'Files', 'acc.metric.evidence': 'Evidence',
+      'acc.metric.directMode': 'Execution', 'acc.metric.calls': 'Operations', 'acc.metric.unresolved': 'Unresolved edits',
+      'acc.files.search': 'Filter files or paths…', 'acc.files.searchLabel': 'Filter deliverables',
+      'acc.files.group': 'Group by module', 'acc.files.flat': 'Flat list',
+      'acc.files.copyAll': 'Copy all paths ({count})', 'acc.files.copiedAll': 'All paths copied',
+      'acc.files.emptyFilter': 'No matching deliverables', 'acc.files.groupOther': 'Project root / Other',
+      'acc.evidence.showFull': 'Show full IDs', 'acc.evidence.hideFull': 'Short IDs',
+      'acc.evidence.fallback': 'Program verification record', 'acc.evidence.summary': '{count} verification records (click any ID to copy full value)',
+      'acc.evidence.reviewFallback': 'Coordinator or review verification evidence', 'acc.evidence.copied': 'Evidence ID copied',
+      'acc.process.decisionTitle': 'Coordinator decision & execution', 'acc.process.receiptTitle': 'Receipt & diagnostics',
+      'acc.process.live': 'Live',
+      'acc.rawOutput': 'View raw output', 'acc.rawLatest': 'Show full message',
+      'acc.summary.readFile': 'Read & verified file: {file}',
+      'acc.summary.grepMatches': 'Found {count} matches{target}',
+      'acc.summary.grepTarget': ' ({file}, ...)',
+      'acc.summary.cmdSuccess': 'Command succeeded{target}',
+      'acc.summary.cmdFailed': 'Command failed{target}',
+      'acc.summary.cmdOutput': 'Command output{target}',
+      'acc.receiptRows.evidenceCount': '{count} items',
     })
 
     function collaborationRecords(t, plan, session) {
@@ -3561,132 +3858,124 @@ window.__ModuleLoader__.load({
     }
 
     const FOCUS_BOARD_STYLES = `
-.ddf-board-root:has(.ddf-focus-board) { --ddf-focus-surface:var(--dsw-alias-bg-layer-1,#fff); --ddf-focus-ink:var(--dsw-alias-label-primary,#1d1d1f); --ddf-focus-muted:var(--dsw-alias-label-secondary,#6e6e73); --ddf-focus-canvas:color-mix(in srgb,var(--ddf-focus-surface) 96%,var(--ddf-focus-ink)); --ddf-focus-line:color-mix(in srgb,var(--ddf-focus-ink) 12%,var(--ddf-focus-surface)); --ddf-focus-blue:var(--dsw-alias-state-business-primary,#007aff); --ddf-focus-tint:color-mix(in srgb,var(--ddf-focus-blue) 9%,var(--ddf-focus-surface)); overflow:hidden; background:var(--ddf-focus-canvas); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif; }
+.ddf-board-root:has(.ddf-focus-board) { --ddf-focus-surface:var(--dsw-alias-bg-layer-1,#fff); --ddf-focus-ink:var(--dsw-alias-label-primary,#1d1d1f); --ddf-focus-muted:var(--dsw-alias-label-secondary,#6e6e73); --ddf-focus-canvas:color-mix(in oklab,var(--ddf-focus-surface) 95%,var(--ddf-focus-ink)); --ddf-focus-elevated:color-mix(in oklab,var(--ddf-focus-surface) 91%,var(--ddf-focus-ink)); --ddf-focus-hover:color-mix(in oklab,var(--ddf-focus-ink) 5%,transparent); --ddf-focus-line:color-mix(in oklab,var(--ddf-focus-ink) 12%,var(--ddf-focus-surface)); --ddf-focus-line-strong:color-mix(in oklab,var(--ddf-focus-ink) 18%,var(--ddf-focus-surface)); --ddf-focus-hairline:color-mix(in oklab,var(--ddf-focus-ink) 7%,var(--ddf-focus-surface)); --ddf-focus-blue:var(--dsw-alias-state-business-primary,#007aff); --ddf-focus-tint:color-mix(in oklab,var(--ddf-focus-blue) 10%,var(--ddf-focus-surface)); overflow:hidden; background:var(--ddf-focus-canvas); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; }
 .ddf-focus-board { flex:1 1 auto; height:100%; min-height:0; max-width:none; padding:0; gap:0; overflow:auto; overflow-anchor:none; overscroll-behavior:contain; scrollbar-width:thin; container:ddf-focus / inline-size; }
 .ddf-focus-board [hidden] { display:none!important; }
-.ddf-focus-board>.ddf-board-header { flex:none; position:sticky; top:0; z-index:3; background:var(--ddf-focus-surface); padding:20px max(24px,calc((100% - 880px)/2)) 16px; margin:0; gap:16px; border-color:var(--ddf-focus-line); box-shadow:0 2px 12px color-mix(in srgb,var(--ddf-focus-ink) 3%,transparent); }
-.ddf-focus-board pre { max-height:none; overflow:visible; }
-.ddf-focus-board .ddf-board-title { min-width:0; margin:0; font-size:16px; font-weight:600; line-height:1.5; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; overflow-wrap:anywhere; }
+.ddf-focus-board>.ddf-board-header { flex:none; background:transparent; padding:1.25rem var(--ddf-acc-gutter,max(24px,calc((100% - 880px)/2))) .5rem; margin:0; gap:1rem 1.5rem; border-bottom:0; }
+.ddf-focus-board pre:not(.ddf-acc-raw-pre) { max-height:none; overflow:visible; }
+.ddf-focus-board .ddf-board-title { min-width:0; margin:0; font-size:1.125rem; font-weight:600; line-height:1.45; text-wrap:balance; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; overflow-wrap:anywhere; }
 .ddf-focus-heading { flex:1; min-width:0; }
-.ddf-focus-heading-line { display:flex; align-items:center; flex-wrap:wrap; gap:6px 12px; }
-.ddf-focus-arrangement { flex:none; padding:3px 8px; border-radius:6px; background:var(--ddf-focus-tint); color:var(--ddf-focus-blue); font-size:11px; font-weight:500; }
-.ddf-focus-current { display:flex; align-items:center; gap:7px; margin:7px 0 0; font-size:13px; color:var(--ddf-focus-ink); }
-.ddf-focus-status-dot { width:6px; height:6px; flex:none; border-radius:50%; background:var(--ddf-focus-muted); }
+.ddf-focus-heading-line { display:flex; align-items:center; flex-wrap:wrap; gap:.375rem .75rem; margin-top:.375rem; }
+.ddf-focus-arrangement { flex:none; padding:.125rem .5rem; border-radius:.375rem; background:var(--ddf-focus-tint); color:var(--ddf-focus-blue); font-size:.75rem; font-weight:500; }
+.ddf-focus-current { display:flex; align-items:center; gap:.4375rem; margin:.4375rem 0 0; font-size:.8125rem; color:var(--ddf-focus-ink); }
+.ddf-focus-status-dot { width:.375rem; height:.375rem; flex:none; border-radius:50%; background:var(--ddf-focus-muted); }
 .ddf-focus-status-dot[data-state="running"],.ddf-focus-status-dot[data-state="starting"] { background:var(--ddf-focus-blue); }
 .ddf-focus-status-dot[data-state="accepted"] { background:var(--ddf-board-success); }
 .ddf-focus-status-dot[data-state="failed"],.ddf-focus-status-dot[data-state="blocked"] { background:var(--ddf-board-error); }
-.ddf-focus-board .ddf-board-meta { font-size:11px; margin:5px 0 0; color:var(--ddf-focus-muted); }
-.ddf-focus-board .ddf-board-actions { gap:6px; flex-wrap:wrap; max-width:240px; justify-content:flex-end; }
-.ddf-focus-board .ddf-board-action { font-size:12px; min-height:30px; border-radius:7px; background:var(--ddf-focus-surface); border-color:var(--ddf-focus-line); }
-.ddf-focus-stats { display:flex; flex-wrap:wrap; align-items:center; gap:7px 18px; padding:12px max(24px,calc((100% - 880px)/2)); font-size:12px; color:var(--ddf-focus-muted); flex:none; }
-.ddf-focus-stats:empty { display:none; }
-.ddf-focus-stats>strong { color:var(--dsw-alias-label-primary,#1f2329); font-size:13px; font-weight:500; }
-.ddf-focus-stats .ddf-board-status { margin:0; padding:2px 8px; font-size:11px; }
-.ddf-focus-context { flex:none; padding:10px max(24px,calc((100% - 880px)/2)) 14px; border-bottom:1px solid var(--ddf-focus-line); font-size:12px; }
+.ddf-focus-board .ddf-board-meta { font-size:.75rem; margin:.5rem 0 0; color:var(--ddf-focus-muted); font-variant-numeric:tabular-nums; }
+.ddf-focus-board .ddf-board-actions { display:flex; align-items:center; gap:.5rem; flex:0 0 auto; flex-wrap:nowrap; justify-content:flex-end; padding-top:.125rem; }
+.ddf-focus-board .ddf-board-action { font-size:.8125rem; min-height:2rem; padding:.375rem .75rem; border-radius:.4375rem; background:var(--ddf-focus-surface); border:1px solid var(--ddf-focus-line-strong); color:var(--ddf-focus-ink); cursor:pointer; white-space:nowrap; }
+.ddf-focus-board .ddf-board-action:hover:not(:disabled) { background:var(--ddf-focus-elevated); }
+.ddf-focus-board .ddf-board-action-icon { min-inline-size:2rem; padding-inline:.5rem; }
+.ddf-focus-context { flex:none; padding:.625rem var(--ddf-acc-gutter,max(24px,calc((100% - 880px)/2))) .875rem; border-bottom:1px solid var(--ddf-focus-line); font-size:.75rem; }
 .ddf-focus-context>summary { cursor:pointer; color:var(--dsw-alias-label-secondary,#646a73); width:fit-content; }
-.ddf-focus-context .ddf-board-hero { margin-top:12px; padding:12px 15px; }
-.ddf-focus-context .ddf-board-goal { font-size:14px; }
-.ddf-focus-context .ddf-board-decision { margin-top:12px; }
+.ddf-focus-context .ddf-board-hero { margin-top:.75rem; padding:.75rem .9375rem; }
+.ddf-focus-context .ddf-board-goal { font-size:.875rem; }
+.ddf-focus-context .ddf-board-decision { margin-top:.75rem; }
 .ddf-focus-context .ddf-board-decision-main { grid-template-columns:1fr 1.3fr; }
-.ddf-focus-context .ddf-board-decision-level strong { font-size:22px; }
-.ddf-focus-context .ddf-board-decision-signals,.ddf-focus-context .ddf-board-decision-note { font-size:12px; }
-.ddf-focus-context .ddf-board-diagnostics { margin-top:10px; }
-.ddf-focus-notices { flex:none; padding:0 max(24px,calc((100% - 880px)/2)); font-size:12px; }
+.ddf-focus-context .ddf-board-decision-level strong { font-size:1.375rem; }
+.ddf-focus-context .ddf-board-decision-signals,.ddf-focus-context .ddf-board-decision-note { font-size:.75rem; }
+.ddf-focus-context .ddf-board-diagnostics { margin-top:.625rem; }
+.ddf-focus-notices { flex:none; padding:0 var(--ddf-acc-gutter,max(24px,calc((100% - 880px)/2))); font-size:.75rem; }
 .ddf-focus-notices:empty { display:none; }
-.ddf-focus-notices .ddf-board-next,.ddf-focus-notices .ddf-board-empty,.ddf-focus-notices .ddf-chat-notice { margin:8px 0; padding:9px 12px; font-size:12px; }
-.ddf-focus-board>.ddf-board-load-issue,.ddf-focus-board>.ddf-board-inline-notice { margin:8px 22px; flex:none; }
+.ddf-focus-notices .ddf-board-next,.ddf-focus-notices .ddf-board-empty,.ddf-focus-notices .ddf-chat-notice { margin:.5rem 0; padding:.5625rem .75rem; font-size:.75rem; }
+.ddf-focus-board>.ddf-board-load-issue,.ddf-focus-board>.ddf-board-inline-notice { margin:.5rem 1.375rem; flex:none; }
 .ddf-focus-workspace { flex:none; min-height:0; display:grid; grid-template-columns:minmax(0,1fr); position:relative; }
 .ddf-focus-workspace[data-drawer-open="true"] { grid-template-columns:minmax(0,1fr) minmax(290px,34%); }
 .ddf-focus-feed { min-width:0; min-height:0; }
-.ddf-focus-members { display:flex; flex-wrap:wrap; gap:6px; padding:14px max(24px,calc((100% - 880px)/2)); border-bottom:1px solid var(--ddf-focus-line); background:var(--ddf-focus-surface); }
-.ddf-focus-members button { display:inline-flex; align-items:center; gap:7px; max-width:210px; min-height:34px; padding:5px 10px; border:1px solid transparent; border-radius:8px; background:transparent; color:var(--ddf-focus-muted); font:inherit; font-size:12px; line-height:1.5; cursor:pointer; }
+.ddf-focus-members { display:flex; flex-wrap:wrap; gap:.375rem; padding:.875rem var(--ddf-acc-gutter,max(24px,calc((100% - 880px)/2))); border-bottom:1px solid var(--ddf-focus-line); background:var(--ddf-focus-surface); }
+.ddf-focus-members button { display:inline-flex; align-items:center; gap:.4375rem; max-width:210px; min-height:2rem; padding:.3125rem .625rem; border:1px solid transparent; border-radius:.5rem; background:transparent; color:var(--ddf-focus-muted); font:inherit; font-size:.75rem; line-height:1.5; cursor:pointer; }
 .ddf-focus-members button>span:last-child { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 .ddf-focus-members button:hover { background:var(--ddf-focus-canvas); }
-.ddf-focus-members button[aria-pressed="true"] { background:var(--ddf-focus-tint); border-color:color-mix(in srgb,var(--ddf-focus-blue) 18%,transparent); color:var(--ddf-focus-blue); }
-.ddf-focus-avatar { width:32px; height:32px; border-radius:10px; display:inline-flex; align-items:center; justify-content:center; flex:none; background:var(--ddf-focus-tint); border:1px solid color-mix(in srgb,var(--ddf-focus-blue) 12%,transparent); color:var(--ddf-focus-blue); font-size:12px; font-weight:500; }
-.ddf-focus-members .ddf-focus-avatar { width:23px; height:23px; font-size:10px; }
-.ddf-focus-messages { width:100%; max-width:880px; margin:0 auto; padding:24px; }
-.ddf-focus-history { margin:0 0 20px; text-align:center; }
-.ddf-focus-message { display:flex; gap:12px; margin:0 0 24px; min-width:0; }
-.ddf-focus-message-main { flex:1; min-width:0; max-width:calc(100% - 44px); }
-.ddf-focus-byline { display:flex; align-items:baseline; flex-wrap:wrap; gap:4px 10px; margin-bottom:7px; font-size:12px; color:var(--ddf-focus-muted); }
-.ddf-focus-byline strong { font-size:13px; font-weight:500; color:var(--ddf-focus-ink); }
-.ddf-focus-byline time { margin-left:auto; font-size:11px; font-variant-numeric:tabular-nums; }
-.ddf-focus-model { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:11px; overflow-wrap:anywhere; }
-.ddf-focus-bubble { border:1px solid var(--ddf-focus-line); border-radius:4px 14px 14px; background:var(--ddf-focus-surface); padding:14px 16px; font-size:14px; line-height:1.6; overflow-wrap:anywhere; white-space:pre-wrap; }
-.ddf-focus-conclusion { display:block; margin-bottom:6px; font-size:15px; font-weight:600; }
-.ddf-focus-reason { margin-top:12px; padding-top:10px; border-top:1px solid var(--ddf-focus-line); white-space:normal; }
-.ddf-focus-reason>summary { width:fit-content; cursor:pointer; font-size:12px; color:var(--ddf-focus-blue); }
-.ddf-focus-reason>p { margin:12px 0 0; white-space:pre-wrap; }
+.ddf-focus-members button[aria-pressed="true"] { background:var(--ddf-focus-tint); border-color:color-mix(in oklab,var(--ddf-focus-blue) 22%,transparent); color:var(--ddf-focus-blue); }
+.ddf-focus-avatar { width:2rem; height:2rem; border-radius:.625rem; display:inline-flex; align-items:center; justify-content:center; flex:none; background:var(--ddf-focus-tint); border:1px solid color-mix(in oklab,var(--ddf-focus-blue) 16%,transparent); color:var(--ddf-focus-blue); font-size:.75rem; font-weight:500; }
+.ddf-focus-members .ddf-focus-avatar { width:1.4375rem; height:1.4375rem; font-size:.75rem; }
+.ddf-focus-messages { width:100%; max-width:880px; margin:0 auto; padding:1.25rem; }
+.ddf-focus-history { margin:0 0 1.25rem; text-align:center; }
+.ddf-focus-message { display:flex; gap:.75rem; margin:0 0 1.25rem; min-width:0; }
+.ddf-focus-message-main { flex:1; min-width:0; max-width:calc(100% - 2.75rem); }
+.ddf-focus-byline { display:flex; align-items:baseline; flex-wrap:wrap; gap:.25rem .625rem; margin-bottom:.4375rem; font-size:.75rem; color:var(--ddf-focus-muted); }
+.ddf-focus-byline strong { font-size:.8125rem; font-weight:500; color:var(--ddf-focus-ink); }
+.ddf-focus-byline time { margin-left:auto; font-size:.75rem; font-variant-numeric:tabular-nums; }
+.ddf-focus-model { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:.75rem; overflow-wrap:anywhere; }
+.ddf-focus-bubble { border:1px solid var(--ddf-focus-line); border-radius:.25rem .875rem .875rem; background:var(--ddf-focus-surface); padding:.875rem 1rem; font-size:.875rem; line-height:1.6; overflow-wrap:anywhere; white-space:pre-wrap; }
+.ddf-focus-conclusion { display:block; margin-bottom:.375rem; font-size:.9375rem; font-weight:600; }
+.ddf-focus-reason { margin-top:.75rem; padding-top:.625rem; border-top:1px solid var(--ddf-focus-hairline); white-space:normal; }
+.ddf-focus-reason>summary { width:fit-content; cursor:pointer; font-size:.75rem; color:var(--ddf-focus-blue); }
+.ddf-focus-reason>p { margin:.75rem 0 0; white-space:pre-wrap; }
 .ddf-focus-message[data-source="decision"] .ddf-focus-conclusion { color:var(--ddf-focus-blue); }
 .ddf-focus-message[data-source="issue"] .ddf-focus-bubble { border-left:2px solid var(--ddf-board-error); }
 .ddf-focus-message[data-source="verification"] .ddf-focus-bubble { border-left:2px solid var(--dsw-alias-state-business-primary,#2878e5); }
 .ddf-focus-message[data-member="user"] { flex-direction:row-reverse; }
-.ddf-focus-message[data-member="user"] .ddf-focus-message-main { flex:initial; max-width:min(640px,calc(100% - 44px)); }
-.ddf-focus-message[data-member="user"] .ddf-focus-bubble { border-color:transparent; border-radius:14px 4px 14px 14px; background:var(--ddf-focus-tint); }
-.ddf-focus-message[data-compact="true"] { margin-bottom:16px; }
-.ddf-focus-message[data-compact="true"]>.ddf-focus-avatar { width:24px; height:24px; margin:3px 4px; border-radius:8px; font-size:10px; }
-.ddf-focus-message[data-compact="true"] .ddf-focus-bubble { border:0; border-left:2px solid var(--ddf-focus-line); border-radius:0; background:transparent; padding:2px 0 2px 12px; font-size:12px; color:var(--ddf-focus-muted); }
+.ddf-focus-message[data-member="user"] .ddf-focus-message-main { flex:initial; max-width:min(640px,calc(100% - 2.75rem)); }
+.ddf-focus-message[data-member="user"] .ddf-focus-bubble { border-color:transparent; border-radius:.875rem .25rem .875rem .875rem; background:var(--ddf-focus-tint); }
+.ddf-focus-message[data-compact="true"] { margin-bottom:1rem; }
+.ddf-focus-message[data-compact="true"]>.ddf-focus-avatar { width:1.5rem; height:1.5rem; margin:.1875rem .25rem; border-radius:.5rem; font-size:.75rem; }
+.ddf-focus-message[data-compact="true"] .ddf-focus-bubble { border:0; border-left:2px solid var(--ddf-focus-line); border-radius:0; background:transparent; padding:.125rem 0 .125rem .75rem; font-size:.75rem; color:var(--ddf-focus-muted); }
 .ddf-focus-message[data-compact="true"] .ddf-focus-source { display:none; }
-.ddf-focus-source { display:block; margin:5px 2px 0; color:var(--dsw-alias-label-secondary,#646a73); font-size:11px; }
-.ddf-focus-path { margin:4px 2px; font-size:11px; color:var(--dsw-alias-label-secondary,#646a73); overflow-wrap:anywhere; }
-.ddf-focus-record-link { padding:4px 2px; border:0; background:transparent; color:var(--dsw-alias-state-business-primary,#2878e5); font:inherit; font-size:12px; line-height:1.5; text-align:left; cursor:pointer; }
-.ddf-focus-empty,.ddf-focus-record-note { color:var(--ddf-focus-muted); font-size:11px; margin:12px 0; }
-.ddf-focus-record-note { padding-top:12px; border-top:1px solid var(--ddf-focus-line); line-height:1.6; }
-.ddf-focus-drawer { min-width:0; padding:0 16px 18px; border-left:1px solid var(--dsw-alias-border-l1,#e5e6eb); background:var(--dsw-alias-bg-layer-1,#fff); }
-.ddf-focus-drawer-head { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:14px 0; background:var(--dsw-alias-bg-layer-1,#fff); }
-.ddf-focus-drawer-head h2 { font-size:14px; font-weight:500; margin:0; }
+.ddf-focus-source { display:block; margin:.3125rem .125rem 0; color:var(--dsw-alias-label-secondary,#646a73); font-size:.75rem; }
+.ddf-focus-path { margin:.25rem .125rem; font-size:.75rem; color:var(--dsw-alias-label-secondary,#646a73); overflow-wrap:anywhere; }
+.ddf-focus-record-link { padding:.25rem .125rem; border:0; background:transparent; color:var(--dsw-alias-state-business-primary,#2878e5); font:inherit; font-size:.75rem; line-height:1.5; text-align:left; cursor:pointer; }
+.ddf-focus-empty,.ddf-focus-record-note { color:var(--ddf-focus-muted); font-size:.75rem; margin:.75rem 0; }
+.ddf-focus-record-note { padding-top:.75rem; border-top:1px solid var(--ddf-focus-hairline); line-height:1.6; }
+.ddf-focus-drawer { min-width:0; padding:0 1rem 1.125rem; border-left:1px solid var(--dsw-alias-border-l1,#e5e6eb); background:var(--dsw-alias-bg-layer-1,#fff); }
+.ddf-focus-drawer-head { display:flex; align-items:center; justify-content:space-between; gap:.5rem; padding:.875rem 0; background:var(--dsw-alias-bg-layer-1,#fff); }
+.ddf-focus-drawer-head h2 { font-size:.875rem; font-weight:500; margin:0; }
 .ddf-focus-drawer .ddf-board-section-head { display:none; }
 .ddf-focus-drawer .ddf-board-task-list { display:block; }
-.ddf-focus-task { padding:11px 0; border-bottom:1px solid var(--dsw-alias-border-l1,#e5e6eb); }
-.ddf-focus-task>summary { cursor:pointer; font-size:12px; overflow-wrap:anywhere; }
+.ddf-focus-task { padding:.6875rem 0; border-bottom:1px solid var(--dsw-alias-border-l1,#e5e6eb); }
+.ddf-focus-task>summary { cursor:pointer; font-size:.75rem; overflow-wrap:anywhere; }
 .ddf-focus-task>summary>strong { font-weight:500; }
-.ddf-focus-task>summary>span { display:block; margin:4px 0 0 14px; color:var(--dsw-alias-label-secondary,#646a73); font-size:11px; }
-.ddf-focus-drawer .ddf-board-task { padding:12px 0 2px; border:0; border-radius:0; box-shadow:none; }
-.ddf-focus-drawer .ddf-board-task-title { font-size:14px; }
-.ddf-focus-drawer .ddf-board-task-facts { display:flex; flex-direction:column; gap:8px; }
-.ddf-focus-drawer .ddf-board-task-line,.ddf-focus-drawer .ddf-board-fact-note { font-size:12px; }
-.ddf-focus-board button:focus-visible,.ddf-focus-board summary:focus-visible { outline:2px solid var(--dsw-alias-state-business-primary,#2878e5); outline-offset:2px; }
+.ddf-focus-task>summary>span { display:block; margin:.25rem 0 0 .875rem; color:var(--dsw-alias-label-secondary,#646a73); font-size:.75rem; }
+.ddf-focus-drawer .ddf-board-task { padding:.75rem 0 .125rem; border:0; border-radius:0; box-shadow:none; }
+.ddf-focus-drawer .ddf-board-task-title { font-size:.875rem; }
+.ddf-focus-drawer .ddf-board-task-facts { display:flex; flex-direction:column; gap:.5rem; }
+.ddf-focus-drawer .ddf-board-task-line,.ddf-focus-drawer .ddf-board-fact-note { font-size:.75rem; }
+.ddf-focus-board button:focus-visible,.ddf-focus-board summary:focus-visible,.ddf-focus-board input:focus-visible { outline:2px solid var(--dsw-alias-state-business-primary,#2878e5); outline-offset:2px; }
 @container ddf-focus (max-width:780px) {
- .ddf-focus-board>.ddf-board-header { padding:14px 16px 10px; flex-wrap:wrap; }
- .ddf-focus-board .ddf-board-title { font-size:16px; }
- .ddf-focus-board .ddf-board-meta { font-size:11px; }
+ .ddf-focus-board>.ddf-board-header { padding:.875rem 1rem .625rem; flex-wrap:wrap; }
+ .ddf-focus-board .ddf-board-title { font-size:1rem; }
  .ddf-focus-board .ddf-board-actions { justify-content:flex-start; }
- .ddf-focus-stats { padding:9px 16px; gap:5px 12px; }
- .ddf-focus-context { padding:0 16px 10px; }
+ .ddf-focus-context { padding:0 1rem .625rem; }
  .ddf-focus-context .ddf-board-decision-main { grid-template-columns:minmax(0,1fr); }
- .ddf-focus-members { padding:9px 16px; }
+ .ddf-focus-members { padding:.5625rem 1rem; }
  .ddf-focus-members button { max-width:175px; }
- .ddf-focus-messages { padding:16px; }
- .ddf-focus-notices { padding:0 16px; }
+ .ddf-focus-messages { padding:1rem; }
+ .ddf-focus-notices { padding:0 1rem; }
  .ddf-focus-workspace[data-drawer-open="true"] { grid-template-columns:minmax(0,1fr); }
  .ddf-focus-workspace[data-drawer-open="true"] .ddf-focus-feed { display:none; }
  .ddf-focus-drawer { border-left:0; }
 }
 @container ddf-focus (max-width:480px) {
- .ddf-focus-board>.ddf-board-header { gap:10px; }
- .ddf-focus-board .ddf-board-actions { max-width:none; }
- .ddf-focus-message { gap:8px; }
- .ddf-focus-message-main { max-width:calc(100% - 40px); }
- .ddf-focus-byline { gap:4px 7px; }
- .ddf-focus-bubble { padding:12px; }
+ .ddf-focus-board>.ddf-board-header { gap:.625rem; }
+ .ddf-focus-message { gap:.5rem; }
+ .ddf-focus-message-main { max-width:calc(100% - 2.5rem); }
+ .ddf-focus-byline { gap:.25rem .4375rem; }
+ .ddf-focus-bubble { padding:.75rem; }
  .ddf-focus-model { max-width:100%; }
 }
 `
 
-    function DashboardPage({ t, state, sessionId, plan, openView, enabledView, onFix, detailsOpen, onToggleDetails, notice, updatedAt, connection, member, onMember, onOpenTask, selectedTask, feedRef, onFeedScroll, onLatest, showLatest, drawerButtonRef, history, onMore, artifactActions, onCopyConclusion, copyState }) {
+    function DashboardPage({ t, state, sessionId, plan, openView, enabledView, onFix, detailsOpen, onToggleDetails, notice, updatedAt, connection, member, onMember, onOpenTask, selectedTask, feedRef, onFeedScroll, onLatest, showLatest, history, onMore, artifactActions, onCopyConclusion, copyState, activeTab, onSelectTab, fileQuery, onFileQuery, fileGrouped, onToggleFileGrouped, showFullEvidence, onToggleFullEvidence, onCopyText, copyNotice }) {
       const tasks = plan?.tasks ?? [], status = dashboardStatusKey(plan)
       const statusLabel = plan?.completion ? completionLabel(t, plan.completion) : status === 'accepted' && plan.protocolVersion >= 2
         ? t('chat.receiptPending') : t({ failed: 'view.boardFailed', accepted: 'view.boardDone', review: 'view.boardReview' }[status] || 'status.' + status)
-      const accepted = tasks.filter(task => task.status === 'accepted').length
       const returned = tasks.filter(task => ['review', 'accepted'].includes(task.status)).length
       const pending = tasks.filter(task => !['accepted', 'cancelled'].includes(task.status))
       const running = pending.filter(task => ['starting', 'running'].includes(task.status) || ['starting', 'running'].includes(task.audit?.status)).length
-      const waiting = pending.filter(task => task.status === 'queued' || task.audit?.status === 'queued').length
-      const review = tasks.filter(task => task.status === 'review' && !['queued', 'starting', 'running'].includes(task.audit?.status)).length
-      const problems = pending.map(task => ['failed', 'blocked'].includes(task.audit?.status) ? task.audit : task)
       const rootTask = status === 'cancelled' ? null : dashboardRootTask(tasks)
       const orderedTasks = rootTask ? [rootTask, ...tasks.filter(task => task !== rootTask)] : tasks
+      const expandedTask = orderedTasks.some(task => task.id === selectedTask) ? selectedTask : orderedTasks[0]?.id
       const blockers = plan ? blockersOf(plan) : [], modelBlock = blockers.find(task => task.issue?.code === 'MODEL_CONFIG_INVALID')
       const session = state?.sessions?.find(item => item.sessionId === sessionId), request = session?.source
       const route = plan?.routing || session?.route, sessionTitle = plan?.sessionTitle || session?.sessionTitle
@@ -3694,72 +3983,180 @@ window.__ModuleLoader__.load({
       const decision = plan ? planDecisionState(plan, session)?.decision
         : request?.messageId && session?.decision?.requestId && session.decision.requestId !== request.messageId ? null : session?.decision
       const receipt = plan?.completion
-      // The single state source drives the badge, conclusion card, next step and
-      // task list. While a load has not succeeded, only the load notice shows.
+      // The single state source drives the conclusion card, next step, actions and tab defaults.
       const view = state ? acceptanceViewOf(state, sessionId) : 'empty'
       const loaded = Boolean(state)
-      const badge = { label: t('acc.badge.' + view), tone: acceptanceViewTone(view) }
       const heading = plan?.goal || request?.text || plan?.source?.text || sessionTitle || t('view.currentSession')
-      const arrangement = plan ? t('focus.delegated') : null
+      const arrangement = plan ? t('focus.delegated') : decision?.mode === 'direct' ? t('acc.badge.direct') : null
       const conclusion = acceptanceConclusionOf(t, view, { plan, session, request, decision, execution, tasks, statusLabel, updatedAt })
       const previous = state?.plans?.find(item => item.sessionId === sessionId && item !== plan)
       const next = plan?.completion ? completionNext(t, plan, state) : serviceProblem(plan)?.action || (plan ? dashboardNextText(t, status, tasks, modelBlock, rootTask) : '')
-      const links = (state ? ['chat', 'fleet', 'share'] : ['chat']).map(id => {
-        const enabled = enabledView(id)
-        return h('button', { key: id, type: 'button', className: 'ddf-board-action', disabled: !enabled,
-          title: enabled ? undefined : t('view.unavailable'), onClick: enabled ? () => openView(id) : undefined }, t('view.' + id))
-      })
+      const canCopyConclusion = loaded && ['completed', 'plan_completed', 'partial'].includes(view)
+      const chatEnabled = enabledView('chat'), fleetEnabled = enabledView('fleet'), shareEnabled = enabledView('share')
+      const moreMenuId = 'ddf-acc-more-menu-' + String(sessionId || 'default').replace(/[^a-zA-Z0-9_-]/g, '')
+      const closeMoreMenu = () => {
+        const menu = feedRef.current?.querySelector?.('.ddf-acc-more-menu')
+        if (typeof menu?.hidePopover === 'function' && menu.matches(':popover-open')) menu.hidePopover()
+      }
+      const positionMoreMenu = event => {
+        const trigger = event.currentTarget, menu = trigger.nextElementSibling
+        if (typeof menu?.showPopover !== 'function') return
+        // The native popover opens after the click handler returns.
+        window.requestAnimationFrame(() => {
+          if (!menu.matches(':popover-open')) return
+          const anchor = trigger.getBoundingClientRect(), { width, height } = menu.getBoundingClientRect()
+          menu.style.left = Math.max(12, Math.min(anchor.right - width, window.innerWidth - width - 12)) + 'px'
+          menu.style.top = Math.max(12, Math.min(anchor.bottom + 6, window.innerHeight - height - 12)) + 'px'
+        })
+      }
+      const chatButton = (primary) => h('button', { key: 'chat', type: 'button',
+        className: primary ? 'ddf-board-action ddf-acc-primary' : 'ddf-board-action',
+        disabled: !chatEnabled, title: chatEnabled ? undefined : t('view.unavailable'),
+        onClick: chatEnabled ? () => openView('chat') : undefined }, t('view.chat'))
+      const copyButton = (primary) => canCopyConclusion ? h('button', { key: 'copy', type: 'button',
+        className: primary ? 'ddf-board-action ddf-acc-primary' : 'ddf-board-action',
+        'data-copy-conclusion': '', onClick: () => onCopyConclusion(conclusion.markdown) },
+        t(copyState === 'copied' ? 'acc.copyDone' : copyState === 'failed' ? 'acc.copyFailed' : 'acc.copyConclusion')) : null
+      const moreMenu = loaded ? [
+        h('button', { key: 'more-btn', type: 'button', className: 'ddf-board-action ddf-board-action-icon',
+          popovertarget: moreMenuId, 'aria-label': t('acc.moreActions'), 'aria-haspopup': 'menu', onClick: positionMoreMenu }, '⋯'),
+        h('div', { key: 'more-menu', id: moreMenuId, className: 'ddf-acc-more-menu', popover: 'auto', role: 'menu', 'aria-label': t('acc.moreActions') },
+        ...['chat', 'fleet', 'share'].map(id => {
+          const enabled = enabledView(id)
+          return h('button', { key: id, type: 'button', className: 'ddf-acc-more-item', role: 'menuitem', disabled: !enabled,
+            title: enabled ? undefined : t('view.unavailable'),
+            onClick: () => { closeMoreMenu(); if (enabled) openView(id) } }, t('view.' + id))
+        }),
+        canCopyConclusion ? h('button', { key: 'copy-item', type: 'button', className: 'ddf-acc-more-item', role: 'menuitem',
+          onClick: () => { closeMoreMenu(); onCopyConclusion(conclusion.markdown) } }, t('acc.copyConclusion')) : null)
+      ] : []
+      const headerActions = view === 'completed'
+        ? [chatEnabled ? chatButton(false) : null, copyButton(true), ...moreMenu]
+        : [copyButton(false), chatButton(true), ...moreMenu]
       const metaItems = [
         sessionTitle ? fill(t('view.currentSessionTitle'), { title: sessionTitle }) : t('view.currentSession'),
-        request?.messageId ? fill(t('acc.requestMessage'), { id: shortId(request.messageId) }) : null,
-        receipt?.id ? fill(t('acc.receiptMeta'), { id: shortId(receipt.id) }) : null,
-        t('acc.readonly'),
         connection ? t('sync.' + connection) : null,
-        updatedAt ? fill(t('acc.lastRead'), { time: new Date(updatedAt).toLocaleTimeString() }) : null,
+        updatedAt ? new Date(updatedAt).toLocaleTimeString() : null,
       ].filter(Boolean)
-      const copyButton = loaded && ['completed', 'plan_completed', 'partial'].includes(view) ? h('button', { type: 'button',
-        className: 'ddf-board-action ddf-acc-primary', 'data-copy-conclusion': '', onClick: () => onCopyConclusion(conclusion.markdown) },
-        t(copyState === 'copied' ? 'acc.copyDone' : copyState === 'failed' ? 'acc.copyFailed' : 'acc.copyConclusion')) : null
-      // Retained compact progress line: real counts only, never a percentage.
-      const stats = plan ? h('div', { className: 'ddf-focus-stats', 'aria-label': t('view.boardProgress') },
-        h('span', { className: 'ddf-board-status', 'data-status': status, role: 'status' }, statusLabel),
-        h('strong', null, fill(t('dock.taskCount'), { count: tasks.length })),
-        ...[[t('dock.running'), running], [t('dock.waiting'), waiting], [t('dock.awaitingReview'), tasks.filter(task => task.status === 'review' && !['queued', 'starting', 'running'].includes(task.audit?.status)).length]]
-          .filter(([, count]) => count > 0).map(([label, count]) => h('span', { key: label }, label + ' ' + count)),
-        ...['refused', 'failed', 'blocked'].map(kind => ({ kind, count: problems.filter(task => ['failed', 'blocked'].includes(task.status) && (kind === 'refused' ? requestRefused(task) : !requestRefused(task) && task.status === kind)).length }))
-          .filter(item => item.count > 0).map(item => h('span', { key: item.kind }, t(item.kind === 'refused' ? 'dock.requestRefused' : 'dock.' + item.kind) + ' ' + item.count)),
-        h('span', null, t('dock.accepted') + ' ' + accepted + '/' + tasks.length)) : null
-      // Native <details>: no `open` prop when closed, so a user's fold state
-      // survives read-only progress refreshes; Escape still closes the drawer.
-      const fold = (id, title, meta, open, body) => h('details', { key: id, className: 'ddf-acc-fold', 'data-acceptance-fold': id, open: open ? true : undefined },
-        h('summary', null, h('span', { className: 'ddf-acc-fold-title' }, title),
-          h('span', { className: 'ddf-acc-fold-meta' }, meta || ''), h('span', { className: 'ddf-acc-chev', 'aria-hidden': 'true' })),
-        h('div', { className: 'ddf-acc-fold-body' }, body))
+
+      const deliverablePaths = deliverablePathsOf(receipt, tasks)
+      const evidenceItems = resolveAcceptanceEvidence(t, receipt, tasks)
+      const coverage = plan?.coverage ?? receipt?.coverage
+      const usage = state?.requestUsage?.find(entry => entry.sessionId === sessionId && (!request?.messageId || entry.requestId === request.messageId)) ?? plan?.usage
+      const hasProcess = loaded && (view !== 'empty' || session || previous || usage || state.legacyHost || state.archiveWarning || state.runtimeBuild ||
+        Number.isInteger(state.coordinationPolicyVersion) || Number.isInteger(state.runtimePolicyVersion))
+      const showTasksTab = loaded && view !== 'empty' && (tasks.length > 0 || Boolean(coverage?.items?.length) || !['direct', 'pending', 'unknown'].includes(view))
+      const availableTabs = loaded ? [
+        showTasksTab ? { id: 'tasks', label: t('acc.tab.tasks'), count: tasks.length } : null,
+        deliverablePaths.length ? { id: 'files', label: t('acc.tab.files'), count: deliverablePaths.length } : null,
+        evidenceItems.length ? { id: 'evidence', label: t('acc.tab.evidence'), count: evidenceItems.length } : null,
+        hasProcess ? { id: 'process', label: t('acc.tab.process'), count: null } : null,
+      ].filter(Boolean) : []
+      const fallbackTab = view === 'direct' ? 'process' : (availableTabs[0]?.id || 'process')
+      const currentTab = availableTabs.some(item => item.id === activeTab) ? activeTab : fallbackTab
+
       const hero = plan || request?.text ? h('section', { className: 'ddf-board-hero' },
         h('div', null, h('p', { className: 'ddf-board-hero-label' }, t(request?.messageId ? 'view.boardRequest' : 'view.recordedRequest')),
           h('p', { className: 'ddf-board-goal' }, plan?.goal || request?.text || plan?.source?.text || t('view.unknownSource'))),
         h('span', { className: 'ddf-board-status', 'data-status': status, role: 'status' }, plan ? statusLabel : t('view.actualNoPlan'))) : null
-      const summaryParts = [
-        accepted ? fill(t('acc.summary.accepted'), { count: accepted }) : '',
-        running ? fill(t('acc.summary.running'), { count: running }) : '',
-        waiting ? fill(t('acc.summary.waiting'), { count: waiting }) : '',
-        review ? fill(t('acc.summary.review'), { count: review }) : ''
-      ].filter(Boolean)
-      const tasksMeta = tasks.length ? fill(t('acc.tasksMeta'), { count: tasks.length, summary: summaryParts.join(' · ') || t('acc.summary.allAccepted') }) : t('acc.noManagedTasks')
-      // The drawer toggle stays available (for collaboration deep links) but is
-      // no longer a primary header action; the primary action is Copy conclusion.
       const drawerToggle = h('button', { type: 'button', className: 'ddf-board-action', 'data-drawer-toggle': '', 'aria-expanded': detailsOpen,
-        'aria-controls': 'ddf-focus-task-drawer', ref: drawerButtonRef, onClick: onToggleDetails }, t(detailsOpen ? 'focus.close' : 'focus.tasks'))
-      const tasksFold = fold('tasks', t('acc.fold.tasks'), tasksMeta, ['running', 'completed', 'plan_completed', 'partial'].includes(view), [
-        h(RequirementCoverage, { t, coverage: plan?.coverage ?? receipt?.coverage }),
-        ...(tasks.length ? orderedTasks.map((task, index) => h(AcceptanceTaskCard, { key: task.id, t, task, plan, defaultOpen: index === 0 }))
-          : [h('p', { className: 'ddf-acc-muted' }, t('acc.noTasksHint'))]),
+        'aria-controls': 'ddf-focus-task-drawer', onClick: onToggleDetails }, t(detailsOpen ? 'focus.close' : 'focus.tasks'))
+
+      const tasksPanel = availableTabs.some(item => item.id === 'tasks') ? h('section', {
+        key: 'panel-tasks', className: 'ddf-acc-tabpanel', role: 'tabpanel', id: 'ddf-acc-panel-tasks',
+        'aria-labelledby': 'ddf-acc-tab-tasks', 'data-acceptance-panel': 'tasks', hidden: currentTab !== 'tasks',
+      },
+      h(RequirementCoverage, { t, coverage, defaultOpen: ['plan_completed', 'partial'].includes(view) }),
+        ...(tasks.length ? orderedTasks.map(task => h(AcceptanceTaskCard, { key: task.id, t, task, plan, defaultOpen: task.id === tasks[0]?.id }))
+        : [h('p', { className: 'ddf-acc-muted' }, t('acc.noTasksHint'))]),
+      h('div', { className: 'ddf-acc-tools-row' },
         drawerToggle,
-        plan ? h('details', { className: 'ddf-board-diagnostics' }, h('summary', null, t('view.source')), h(PlanDetails, { t, plan, sessionId, hidden: false })) : null,
-        previous ? h('details', { className: 'ddf-board-diagnostics', 'data-previous-request': previous.source?.messageId || 'unknown' },
-          h('summary', null, t('view.otherRequest')), h('p', null, previous.goal, ' · ', previous.completion ? completionLabel(t, previous.completion) : t('status.' + previous.status)),
-          h('p', null, previous.source?.text || t('view.unknownSource')), h('p', null, t('view.message') + '：', previous.source?.messageId || '—')) : null,
-      ])
+        plan ? h('details', { className: 'ddf-board-diagnostics' }, h('summary', null, t('view.source')), h(PlanDetails, { t, plan, sessionId, hidden: false })) : null)) : null
+
+      const parsedFiles = deliverablePaths.map(splitDeliverablePath)
+      const normalizedQuery = String(fileQuery || '').trim().toLowerCase()
+      const filteredFiles = normalizedQuery ? parsedFiles.filter(item => item.fullPath.toLowerCase().includes(normalizedQuery)) : parsedFiles
+      const renderFileRow = (item, prefix, index) => {
+        const relDir = prefix && item.dir.startsWith(prefix) ? item.dir.slice(prefix.length) : item.dir
+        const copied = artifactActions?.result?.path === item.fullPath && artifactActions.result.status === 'copied'
+        const failed = artifactActions?.result?.path === item.fullPath && artifactActions.result.status === 'failed'
+        return h('li', { key: item.fullPath + ':' + index, className: 'ddf-acc-file-row', 'data-acc-file': item.fullPath },
+          h('span', { className: 'ddf-acc-ext', 'data-ext': item.ext }, item.ext),
+          h('div', { className: 'ddf-acc-file-main', title: item.fullPath },
+            h('span', { className: 'ddf-acc-file-name' }, item.name),
+            relDir ? h('span', { className: 'ddf-acc-file-dir' }, relDir) : null),
+          artifactActions?.copy ? h('span', { className: 'ddf-acc-copy-wrap' },
+            h('button', { type: 'button', className: 'ddf-acc-mini', 'data-acc-copy': item.fullPath,
+              'data-copied': copied ? 'true' : undefined, 'aria-label': t('artifacts.copy') + '：' + item.fullPath,
+              onClick: () => artifactActions.copy(item.fullPath) }, t(copied ? 'artifacts.copied' : failed ? 'acc.copyFailed' : 'artifacts.copy'))) : null)
+      }
+      let filesContent = null
+      if (!filteredFiles.length) {
+        filesContent = h('p', { className: 'ddf-acc-muted' }, t('acc.files.emptyFilter'))
+      } else if (fileGrouped) {
+        const groups = new Map()
+        for (const item of filteredFiles) {
+          if (!groups.has(item.groupKey)) groups.set(item.groupKey, [])
+          groups.get(item.groupKey).push(item)
+        }
+        filesContent = [...groups.entries()].map(([groupKey, items], groupIndex) => {
+          const prefix = commonPathPrefix(items.map(entry => entry.fullPath))
+          const groupLabel = groupKey.split('/').filter(Boolean).slice(-2).join(' / ') || groupKey || t('acc.files.groupOther')
+          return h('details', { key: groupKey, className: 'ddf-acc-disclosure', 'data-acceptance-file-group': groupKey,
+            open: groupIndex < 3 || Boolean(normalizedQuery) ? true : undefined },
+          h('summary', { className: 'ddf-acc-task-head' },
+            h('span', { className: 'ddf-acc-task-chev', 'aria-hidden': 'true' }),
+            h('span', null, groupLabel),
+            h('span', { className: 'ddf-acc-pill', 'data-tone': 'gray' }, String(items.length)),
+            prefix ? h('span', { className: 'ddf-acc-group-prefix', title: prefix }, prefix) : null),
+          h('div', { className: 'ddf-acc-task-body' },
+            h('ul', { className: 'ddf-acc-file-list' }, ...items.map((item, idx) => renderFileRow(item, prefix, idx)))))
+        })
+      } else {
+        filesContent = h('div', { className: 'ddf-acc-card', style: { padding: '0.25rem 0.75rem' } },
+          h('ul', { className: 'ddf-acc-file-list' }, ...filteredFiles.map((item, idx) => renderFileRow(item, '', idx))))
+      }
+      const copyFeedback = tab => copyNotice?.tab === tab ? h('span', { role: 'status', className: 'ddf-acc-copy-notice',
+        'data-copy-status': copyNotice.status }, copyNotice.message) : null
+      const filesPanel = availableTabs.some(item => item.id === 'files') ? h('section', {
+        key: 'panel-files', className: 'ddf-acc-tabpanel', role: 'tabpanel', id: 'ddf-acc-panel-files',
+        'aria-labelledby': 'ddf-acc-tab-files', 'data-acceptance-panel': 'files', hidden: currentTab !== 'files',
+      },
+      h('div', { className: 'ddf-acc-files-bar' },
+        parsedFiles.length > 5 ? h('input', { type: 'search', className: 'ddf-acc-search', placeholder: t('acc.files.search'),
+          'aria-label': t('acc.files.searchLabel'), value: fileQuery, onChange: event => onFileQuery(event.target.value) }) : null,
+        parsedFiles.length > 5 ? h('button', { type: 'button', className: 'ddf-board-action', 'data-toggle-file-group': '',
+          onClick: onToggleFileGrouped }, t(fileGrouped ? 'acc.files.flat' : 'acc.files.group')) : null,
+        h('button', { type: 'button', className: 'ddf-board-action', 'data-copy-all-files': '',
+          onClick: () => onCopyText('files', filteredFiles.map(item => item.fullPath).join('\n'), t('acc.files.copiedAll')) },
+          fill(t('acc.files.copyAll'), { count: filteredFiles.length })),
+        copyFeedback('files')),
+      ...(Array.isArray(filesContent) ? filesContent : [filesContent])) : null
+
+      const evidencePanel = availableTabs.some(item => item.id === 'evidence') ? h('section', {
+        key: 'panel-evidence', className: 'ddf-acc-tabpanel', role: 'tabpanel', id: 'ddf-acc-panel-evidence',
+        'aria-labelledby': 'ddf-acc-tab-evidence', 'data-acceptance-panel': 'evidence', hidden: currentTab !== 'evidence',
+      },
+      h('div', { className: 'ddf-acc-card' },
+        h('div', { className: 'ddf-acc-ev-bar' },
+          h('span', null, fill(t('acc.evidence.summary'), { count: evidenceItems.length })),
+          h('button', { type: 'button', className: 'ddf-board-action', 'data-toggle-evidence-uuid': '',
+            onClick: onToggleFullEvidence }, t(showFullEvidence ? 'acc.evidence.hideFull' : 'acc.evidence.showFull')),
+          copyFeedback('evidence')),
+        h('div', null, ...evidenceItems.map((item, index) => h('div', { key: item.id + ':' + index, className: 'ddf-acc-ev-row', 'data-acc-evidence-item': item.id },
+          h('span', { className: item.ok ? 'ddf-acc-ok' : 'ddf-acc-bad', 'aria-hidden': 'true' }, item.ok ? '✓' : '✕'),
+          h('div', { className: 'ddf-acc-ev-main' },
+            h('div', { className: 'ddf-acc-ev-desc' }, item.desc),
+            (item.taskTitle || item.tool || item.time) ? h('div', { className: 'ddf-acc-ev-sub' },
+              item.taskTitle ? h('span', null, item.taskTitle) : null,
+              item.tool ? h('span', null, item.tool) : null,
+              item.time ? h('span', null, item.time) : null) : null,
+            item.raw ? h('details', { className: 'ddf-acc-raw-details', 'data-raw-output': '' },
+              h('summary', null, t('acc.rawOutput')),
+              h('pre', { className: 'ddf-acc-raw-pre' }, item.raw)) : null),
+          h('button', { type: 'button', className: 'ddf-acc-ev-id', 'data-copy-evidence-id': item.id, title: item.id,
+            onClick: () => onCopyText('evidence', item.id, t('acc.evidence.copied')) }, showFullEvidence ? item.id : item.compactId)))))) : null
+
       const workerModel = tasks.map(task => task.modelRoute?.actual ?? task.modelRoute?.resolved ?? task.model).find(Boolean)?.model
       const decisionState = planDecisionState(plan, session), decisionPending = decisionState?.decisionCurrent === false
       const decisionRows = [
@@ -3769,53 +4166,93 @@ window.__ModuleLoader__.load({
         [t('acc.auditMode'), tasks.some(task => task.audit || task.reviewPolicy === 'independent') ? t('audit.title') : t('view.auditCoordinator')],
         [t('acc.attempts'), plan?.activationBudget ? plan.activationBudget.used + ' / ' + plan.activationBudget.limit : t('cfg.unknown')]
       ]
-      const decisionMeta = decisionPending ? t('decision.newMessage') : decision?.mode === 'direct' ? t('acc.decisionMeta.direct')
-        : decision?.mode === 'delegate' ? fill(t('acc.decisionMeta.delegate'), { count: Math.max(1, running) }) : t('acc.decisionMeta.unknown')
-      const decisionFold = fold('decision', t('acc.fold.decision'), decisionMeta, false, [
-        session?.latestMessage?.text && session.latestMessage.messageId !== request?.messageId ? h('p', { className: 'ddf-source' },
-          h('strong', null, t('request.latest') + '：'), session.latestMessage.text) : null,
-        // The original request belongs with the coordinator decision, not at
-        // the top of the task list where it duplicated the header/conclusion.
-        hero,
-        h('div', { className: 'ddf-acc-section' }, h('div', { className: 'ddf-acc-label' }, t('acc.decisionSummary')),
-          ...decisionRows.map(([key, value], index) => h('div', { key: index, className: 'ddf-acc-kv' },
-            h('span', { className: 'k' }, key), h('span', { className: 'v' }, value)))),
-        plan || session || route ? h(BoardDecision, { t, session, plan, status, running }) : null,
-        h('div', { className: 'ddf-focus-notices' },
-          h(CoordinationIssueNotice, { t, plan }),
-          !plan?.completion && plan?.coordinatorIssue && !plan.coordinatorIssue.resolvedAt && !plan.cancelled ? h(ServiceIssueNotice, { t, issue: plan.coordinatorIssue }) : null,
-          h(InputDetails, { t, plan }),
-          plan ? h('section', { className: 'ddf-board-next', role: 'status' }, h('b', null, t('view.boardNext') + '：'), next,
-            status === 'cancelled' && tasks.some(task => task.status !== 'accepted') ? h('p', null, fill(t('view.boardUnfinished'), { tasks: tasks.filter(task => task.status !== 'accepted').map(task => task.title || task.id).join('、') })) : null,
-            plan.dispatchWait?.message && !['accepted', 'cancelled'].includes(status) ? h('p', null, t('plans.dispatchWaiting') + plan.dispatchWait.message) : null,
-            plan.autoDispatch === false && blockers.length && status !== 'cancelled' ? h('p', null, t('plans.autoPaused')) : null,
-            modelBlock && status !== 'cancelled' ? h('button', { type: 'button', className: 'ddf-board-action', onClick: () => onFix(modelBlock.issue.tier) }, t('plans.fixModel')) : null) : null)
-      ])
       const cleanup = plan?.cancellation?.cleanup ?? receipt?.cleanup
+      const cleanupPending = Boolean(cleanup && cleanup.status !== 'completed')
+      const cleanupItems = cleanupPending ? h('ul', { 'data-cleanup': cleanup.status, style: { margin: '0.375rem 0 0', paddingInlineStart: '1.125rem', fontSize: '0.75rem' } },
+        ...(cleanup.remaining ?? []).map(item => h('li', { key: item.childId || item.taskId + item.role },
+          item.taskId + ' · ' + item.role + '：' + (item.error || t('completion.cleanupPending'))))) : null
+      const processService = serviceProblem(plan)
+      const receiptEvidence = receipt?.evidence ?? []
       const receiptRows = receipt ? [
         [t('acc.receiptRows.id'), receipt.id],
         [t('acc.receiptRows.at'), Number.isFinite(receipt.at) ? new Date(receipt.at).toLocaleString() : t('cfg.unknown')],
         [t('acc.receiptRows.outcome'), completionLabel(t, receipt)],
-        [t('acc.receiptRows.evidence'), (receipt.evidence ?? []).join('、') || t('acc.receiptRows.none')],
+        [t('acc.receiptRows.evidence'), receiptEvidence.length > 3
+          ? h('div', null,
+              fill(t('acc.receiptRows.evidenceCount'), { count: receiptEvidence.length }),
+              h('details', { className: 'ddf-acc-raw-details', 'data-raw-evidence-ids': '' },
+                h('summary', null, t('acc.rawOutput')),
+                h('pre', { className: 'ddf-acc-raw-pre' }, receiptEvidence.join('\n'))))
+          : (receiptEvidence.join('、') || t('acc.receiptRows.none'))],
         [t('acc.receiptRows.deliverables'), String((receipt.deliverables ?? []).length)],
-        [t('acc.receiptRows.cleanup'), cleanup?.status && cleanup.status !== 'completed' ? t('acc.receiptRows.pending') : t('acc.receiptRows.released')]
+        [t('acc.receiptRows.cleanup'), cleanupPending ? t('acc.receiptRows.pending') : t('acc.receiptRows.released')]
       ].map(([key, value], index) => h('div', { key: index, className: 'ddf-acc-kv' }, h('span', { className: 'k' }, key), h('span', { className: 'v' }, value))) : null
-      const receiptFold = fold('receipt', t('acc.fold.receipt'), receipt?.id ? fill(t('acc.receiptMeta'), { id: shortId(receipt.id) }) : t('acc.noReceipt'), false, [
-        h(CompletionReceipt, { t, plan, state }),
-        receiptRows,
-        receipt ? null : h('p', { className: 'ddf-acc-muted' }, t('acc.receiptFoldHint'))
-      ])
-      const diagnosticsFold = fold('diagnostics', t('acc.fold.diagnostics'), t('acc.diagnosticsMeta'), false, [
-        h(UsageDetails, { t, usage: state?.requestUsage?.find(entry => entry.sessionId === sessionId && (!request?.messageId || entry.requestId === request.messageId)) ?? plan?.usage }),
-        state ? h('p', { className: 'ddf-board-inline-notice', 'data-runtime-policy': state.runtimePolicyVersion ?? 'unknown' }, t(state.runtimePolicyVersion >= 2 ? 'runtime.active' : 'runtime.pending')) : null,
-        state ? h('p', { className: 'ddf-board-inline-notice', 'data-coordination-policy': state.coordinationPolicyVersion ?? 'unknown' }, t(state.coordinationPolicyVersion >= 7 && state.executionPolicyVersion >= 1 ? 'coordination.active' : 'coordination.pending')) : null,
-        state?.runtimeBuild ? h('p', { className: 'ddf-board-inline-notice', 'data-runtime-build': state.runtimeBuild }, t('runtime.build') + '：' + state.runtimeBuild) : null,
-        plan?.routingWarnings?.length ? h('p', { className: 'ddf-board-inline-notice' }, fill(t('plans.routeWarnings'), { warnings: plan.routingWarnings.join('；') })) : null,
-        session ? h('details', { className: 'ddf-board-diagnostics' }, h('summary', null, t('view.diagnostics')), h(StateCard, { t, state: { sessions: [session] } })) : null,
-        state?.archiveWarning ? h('details', { className: 'ddf-board-diagnostics' }, h('summary', null, t('view.archiveWarning')), h('p', { className: 'ddf-board-inline-notice' }, state.archiveWarning)) : null,
-        state?.legacyHost ? h('p', { className: 'ddf-board-inline-notice', role: 'status' }, t('view.legacyHost')) : null
-      ])
-      const feedFold = loaded && view !== 'empty' ? fold('feed', t('acc.fold.feed'), t('acc.feedMeta'), view === 'direct',
+      const latestMsg = session?.latestMessage?.text && session.latestMessage.messageId !== request?.messageId
+        ? summarizeLatestMessage(session.latestMessage.text) : null
+
+      const processPanel = hasProcess ? h('section', {
+        key: 'panel-process', className: 'ddf-acc-tabpanel', role: 'tabpanel', id: 'ddf-acc-panel-process',
+        'aria-labelledby': 'ddf-acc-tab-process', 'data-acceptance-panel': 'process', hidden: currentTab !== 'process',
+      },
+      h('div', { className: 'ddf-acc-kv-grid' },
+        h('div', { className: 'ddf-acc-kv-box', 'data-process-card': 'decision' },
+          h('h3', null, t('acc.process.decisionTitle')),
+          latestMsg ? (latestMsg.raw
+            ? h('div', { className: 'ddf-source' },
+                h('p', { style: { margin: 0 } }, h('strong', null, t('request.latest') + '：'), latestMsg.preview),
+                h('details', { className: 'ddf-acc-raw-details', 'data-raw-latest': '' },
+                  h('summary', null, t('acc.rawLatest')),
+                  h('pre', { className: 'ddf-acc-raw-pre' }, latestMsg.raw)))
+            : h('p', { className: 'ddf-source' }, h('strong', null, t('request.latest') + '：'), latestMsg.preview)) : null,
+          hero,
+          previous ? h('details', { className: 'ddf-board-diagnostics', 'data-previous-request': previous.source?.messageId || 'unknown' },
+            h('summary', null, t('view.otherRequest')), h('p', null, previous.goal, ' · ', previous.completion ? completionLabel(t, previous.completion) : t('status.' + previous.status)),
+            h('p', null, previous.source?.text || t('view.unknownSource')), h('p', null, t('view.message') + '：', previous.source?.messageId || '—')) : null,
+          ...decisionRows.map(([key, value], index) => h('div', { key: index, className: 'ddf-acc-kv' },
+            h('span', { className: 'k' }, key), h('span', { className: 'v' }, value))),
+          plan || session || route ? h(BoardDecision, { t, session, plan, status, running }) : null,
+          h('div', { className: 'ddf-focus-notices' },
+            h(CoordinationIssueNotice, { t, plan }),
+            !plan?.completion && plan?.coordinatorIssue && !plan.coordinatorIssue.resolvedAt && !plan.cancelled ? h(ServiceIssueNotice, { t, issue: plan.coordinatorIssue }) : null,
+            h(InputDetails, { t, plan }),
+            plan ? h('section', { className: 'ddf-board-next', role: 'status' }, h('b', null, t('view.boardNext') + '：'), next,
+              status === 'cancelled' && tasks.some(task => task.status !== 'accepted') ? h('p', null, fill(t('view.boardUnfinished'), { tasks: tasks.filter(task => task.status !== 'accepted').map(task => task.title || task.id).join('、') })) : null,
+              plan.dispatchWait?.message && !['accepted', 'cancelled'].includes(status) ? h('p', null, t('plans.dispatchWaiting') + plan.dispatchWait.message) : null,
+              plan.autoDispatch === false && blockers.length && status !== 'cancelled' ? h('p', null, t('plans.autoPaused')) : null,
+              modelBlock && status !== 'cancelled' ? h('button', { type: 'button', className: 'ddf-board-action', onClick: () => onFix(modelBlock.issue.tier) }, t('plans.fixModel')) : null) : null)),
+        h('div', { className: 'ddf-acc-kv-box', 'data-process-card': 'receipt' },
+          h('h3', null, t('acc.process.receiptTitle')),
+          processService ? h('div', { className: 'ddf-acc-kv' },
+            h('span', { className: 'k' }, processService.message),
+            h('span', { className: 'v' },
+              processService.code === 'MODEL_SERVICE_REQUEST_REFUSED'
+                ? h(ServiceErrorDetails, { t, details: processService.details })
+                : (processService.details || ''))) : null,
+          !receipt && cleanupPending ? h('div', { className: 'ddf-acc-kv', role: 'alert' },
+            h('span', { className: 'k' }, t(cleanup.status === 'pending' ? 'completion.cleanupStopping' : 'completion.cleanupPending')),
+            h('span', { className: 'v' }, t(cleanup.status === 'pending' ? 'completion.cleanupWaiting' : 'completion.cleanupNext'), cleanupItems)) : null,
+          receipt && cleanupPending && cleanupItems ? h('div', { className: 'ddf-acc-kv' },
+            h('span', { className: 'k' }, t('acc.receiptRows.cleanup')),
+            h('span', { className: 'v' }, cleanupItems)) : null,
+          receiptRows,
+          receipt ? null : h('p', { className: 'ddf-acc-muted' }, t('acc.receiptFoldHint')),
+          h('details', { className: 'ddf-board-diagnostics', style: { marginTop: '0.625rem' } },
+            h('summary', null, t('acc.fold.diagnostics')),
+            h(UsageDetails, { t, usage }),
+            state ? h('p', { className: 'ddf-board-inline-notice', 'data-runtime-policy': state.runtimePolicyVersion ?? 'unknown' }, t(state.runtimePolicyVersion >= 2 ? 'runtime.active' : 'runtime.pending')) : null,
+            state ? h('p', { className: 'ddf-board-inline-notice', 'data-coordination-policy': state.coordinationPolicyVersion ?? 'unknown' }, t(state.coordinationPolicyVersion >= 7 && state.executionPolicyVersion >= 1 ? 'coordination.active' : 'coordination.pending')) : null,
+            state?.runtimeBuild ? h('p', { className: 'ddf-board-inline-notice', 'data-runtime-build': state.runtimeBuild }, t('runtime.build') + '：' + state.runtimeBuild) : null,
+            plan?.routingWarnings?.length ? h('p', { className: 'ddf-board-inline-notice' }, fill(t('plans.routeWarnings'), { warnings: plan.routingWarnings.join('；') })) : null,
+            session ? h('details', { className: 'ddf-board-diagnostics' }, h('summary', null, t('view.diagnostics')), h(StateCard, { t, state: { sessions: [session] } })) : null,
+            state?.archiveWarning ? h('details', { className: 'ddf-board-diagnostics' }, h('summary', null, t('view.archiveWarning')), h('p', { className: 'ddf-board-inline-notice' }, state.archiveWarning)) : null,
+            state?.legacyHost ? h('p', { className: 'ddf-board-inline-notice', role: 'status' }, t('view.legacyHost')) : null))),
+      view === 'empty' ? null : h('div', { className: 'ddf-acc-feed-card' },
+        h('div', { className: 'ddf-acc-feed-head' },
+          h('strong', null, t('acc.fold.feed')),
+          h('span', null, t('acc.feedMeta')),
+          showLatest && !detailsOpen ? h('button', { type: 'button', className: 'ddf-board-action', onClick: onLatest, 'data-follow-latest': '' }, t('focus.latest')) : null,
+          detailsOpen ? h('button', { type: 'button', className: 'ddf-board-action', 'aria-controls': 'ddf-focus-task-drawer',
+            onClick: onToggleDetails }, t('focus.close')) : null),
         h('div', { className: 'ddf-focus-workspace', 'data-drawer-open': detailsOpen },
           h(CollaborationFeed, { t, plan, session, member, onMember, onOpenTask, history, onMore, artifactActions }),
           h('aside', { id: 'ddf-focus-task-drawer', className: 'ddf-focus-drawer', 'data-task-drawer': '', 'data-selected-task': selectedTask,
@@ -3823,33 +4260,55 @@ window.__ModuleLoader__.load({
             h('div', { className: 'ddf-focus-drawer-head' }, h('h2', null, t('focus.tasks'))),
             plan ? h('section', { 'data-task-list': '' },
               h('div', { className: 'ddf-board-section-head' }, h('h2', { className: 'ddf-board-section-title' }, t('view.boardTasks')), h('span', { className: 'ddf-board-section-note' }, fill(t('view.boardTaskCount'), { count: tasks.length }))),
-              h('div', { className: 'ddf-board-task-list' }, ...orderedTasks.map((task, index) => h('details', { key: task.id, className: 'ddf-focus-task', open: detailsOpen && (selectedTask ? selectedTask === task.id : index === 0) },
+              h('div', { className: 'ddf-board-task-list' }, ...orderedTasks.map(task => h('details', { key: task.id, className: 'ddf-focus-task', open: detailsOpen && task.id === expandedTask },
                 h('summary', null, h('strong', null, task.title || task.id), h('span', null, t(task.status === 'queued' && (task.dependsOn ?? []).some(id => tasks.some(other => other.id === id && other.status !== 'accepted')) ? 'accordion.dependency' : 'status.' + task.status))),
                 h(DashboardTaskCard, { t, task, plan, rootTask, onFix, artifactActions }))))) : null,
             h('p', { className: 'ddf-focus-record-note' }, t('view.boardReturned') + ' ' + returned + '/' + tasks.length,
-              plan?.activationBudget ? ' · ' + t('view.boardAttempts') + ' ' + plan.activationBudget.used + '/' + plan.activationBudget.limit : '')))) : null
+              plan?.activationBudget ? ' · ' + t('view.boardAttempts') + ' ' + plan.activationBudget.used + '/' + plan.activationBudget.limit : ''))))) : null
+
+      const segTabs = availableTabs.length ? h('div', { className: 'ddf-acc-seg-wrap' },
+        h('div', { className: 'ddf-acc-seg', role: 'tablist', 'aria-label': t('acc.tablistLabel'), 'data-acceptance-tablist': '' },
+          ...availableTabs.map((item, idx) => h('button', {
+            key: item.id, type: 'button', className: 'ddf-acc-seg-tab', id: 'ddf-acc-tab-' + item.id,
+            role: 'tab', 'data-acceptance-tab': item.id, 'aria-selected': currentTab === item.id,
+            tabIndex: currentTab === item.id ? 0 : -1,
+            onClick: () => onSelectTab(item.id),
+            onKeyDown: event => {
+              const next = event.key === 'ArrowRight' ? (idx + 1) % availableTabs.length
+                : event.key === 'ArrowLeft' ? (idx - 1 + availableTabs.length) % availableTabs.length
+                : event.key === 'Home' ? 0
+                : event.key === 'End' ? availableTabs.length - 1 : -1
+              if (next < 0) return
+              event.preventDefault()
+              const targetId = availableTabs[next].id
+              onSelectTab(targetId)
+              event.currentTarget.parentElement?.querySelectorAll?.('[role="tab"]')?.[next]?.focus?.()
+            },
+          }, item.label, Number.isFinite(item.count) ? h('span', { className: 'ddf-acc-seg-count' }, String(item.count)) : null)))) : null
+
       return h('div', { className: 'ddf-board-root', 'data-ddf-acceptance': '', 'data-conversation-composer-overlay': '' },
         h('style', null, DASHBOARD_STYLES + FOCUS_BOARD_STYLES + ARTIFACT_STYLES + ACCEPTANCE_STYLES + DECISION_STYLES),
-        h('main', { className: 'ddf-board ddf-focus-board', 'data-status': status, 'data-acceptance-view': view, ref: feedRef, onScroll: onFeedScroll },
+        h('main', { className: 'ddf-board ddf-focus-board', 'data-status': status, 'data-acceptance-view': view, ref: feedRef,
+          onScroll: event => { closeMoreMenu(); onFeedScroll(event) } },
           h('header', { className: 'ddf-board-header' },
             h('div', { className: 'ddf-focus-heading' },
               h('div', { className: 'ddf-acc-eyebrow' }, t(session?.latestMessage?.messageId && session.latestMessage.messageId !== request?.messageId ? 'request.original' : 'acc.eyebrow'), h('span', { className: 'ddf-acc-readonly' }, t('acc.readonly'))),
               h('div', { className: 'ddf-focus-heading-line' },
                 h('h1', { className: 'ddf-board-title', title: heading }, heading),
-                h('span', { className: 'ddf-acc-badge', 'data-tone': badge.tone, role: 'status' }, h('i', { 'aria-hidden': 'true' }), badge.label),
                 arrangement ? h('span', { className: 'ddf-focus-arrangement' }, arrangement) : null),
-              h('p', { className: 'ddf-board-meta' }, metaItems.join(' · '))),
-            h('div', { className: 'ddf-board-actions' },
-              showLatest && !detailsOpen ? h('button', { type: 'button', className: 'ddf-board-action', onClick: onLatest, 'data-follow-latest': '' }, t('focus.latest')) : null,
-              ...links, copyButton)),
+              h('p', { className: 'ddf-board-meta' },
+                connection === 'live' ? h('i', { className: 'ddf-acc-live-dot', 'aria-hidden': 'true' }) : null,
+                metaItems.join(' · '))),
+            h('div', { className: 'ddf-board-actions' }, ...headerActions)),
           notice,
           state?.storageError ? h('p', { className: 'ddf-board-inline-notice', 'data-kind': 'error', role: 'alert' }, state.storageError) : null,
-          // One shared content column: the sticky header uses the same gutter,
-          // so the conclusion, folds, feed and footer line up on both edges.
           h('div', { className: 'ddf-acc-body', 'data-acc-body': '' },
-            loaded ? h(CompletionReceipt, { t, plan, state, conclusion, artifactActions, stats }) : null,
-            loaded ? h('div', { className: 'ddf-focus-context', 'data-acceptance-folds': '' }, tasksFold, decisionFold, receiptFold, diagnosticsFold) : null,
-            feedFold,
+            loaded ? h(CompletionReceipt, { t, plan, state, conclusion, artifactActions, onSelectTab }) : null,
+            segTabs,
+            tasksPanel,
+            filesPanel,
+            evidencePanel,
+            processPanel,
             h('p', { className: 'ddf-acc-footnote' }, h('span', null, t('acc.footnote')), h('span', null, t('acc.footnoteLinks'))))))
     }
 
@@ -3857,18 +4316,25 @@ window.__ModuleLoader__.load({
     function TaskView({ t, sessionId, openView, getViews, onFix, progress }) {
       const result = useChatProgress(progress, sessionId, true, undefined, true)
       const [detailsOpen, setDetailsOpen] = useState(false)
-      const [focus, setFocus] = useState({ key: '', member: 'all', taskId: null })
+      const [focus, setFocus] = useState({ key: '', member: 'all', taskId: null, tab: null, fileQuery: '', fileGrouped: true, showFullEvidence: false })
       const [showLatest, setShowLatest] = useState(false)
       const [artifactCopy, setArtifactCopy] = useState(null)
       const [conclusionCopy, setConclusionCopy] = useState(null)
+      const [copyNotice, setCopyNotice] = useState(null)
       const feedRef = useRef(null)
-      const drawerButtonRef = useRef(null)
       const following = useRef({ key: '', member: 'all', active: false })
       const historyScroll = useRef(null)
       const state = result.data?.sessionId === sessionId ? result.data : null
       const plan = currentPlanOf(state, sessionId)
-      const focusKey = sessionId + ':' + (state?.sessions?.find(item => item.sessionId === sessionId)?.source?.messageId || plan?.source?.messageId || '') + ':' + (plan?.createdAt ?? '')
-      const selection = focus.key === focusKey ? focus : { member: 'all', taskId: null }
+      const requestId = state?.sessions?.find(item => item.sessionId === sessionId)?.source?.messageId || plan?.source?.messageId
+      const focusKey = sessionId + ':' + (requestId ?? plan?.archive?.id ?? '')
+      const newSelection = { member: 'all', taskId: null, tab: null, fileQuery: '', fileGrouped: true, showFullEvidence: false }
+      const selection = focus.key === focusKey ? focus : newSelection
+      const updateFocus = patch => setFocus(previous => {
+        const current = previous.key === focusKey ? previous : newSelection
+        return { ...current, ...(typeof patch === 'function' ? patch(current) : patch), key: focusKey }
+      })
+      const focusProcessTab = () => feedRef.current?.querySelector?.('[data-acceptance-tab="process"]')?.focus?.({ preventScroll: true })
       useEffect(() => {
         const saved = historyScroll.current, page = feedRef.current
         historyScroll.current = null
@@ -3881,18 +4347,21 @@ window.__ModuleLoader__.load({
         const reset = following.current.key !== focusKey || following.current.member !== selection.member
         following.current = { key: focusKey, member: selection.member, active: !reset && following.current.active }
         if (reset) { setShowLatest(false); if (feedRef.current) feedRef.current.scrollTop = 0 }
-        if (following.current.active && feedRef.current?.querySelector?.('[data-acceptance-fold="feed"]')?.open && !detailsOpen)
+        const processPanel = feedRef.current?.querySelector?.('[data-acceptance-panel="process"]')
+        if (following.current.active && processPanel && !processPanel.hidden && !detailsOpen)
           feedRef.current.scrollTop = feedRef.current.scrollHeight
       }, [result.updatedAt, focusKey, selection.member, detailsOpen])
       useEffect(() => {
         if (!detailsOpen || focus.key !== focusKey) return
         const page = feedRef.current, target = page?.querySelector?.('.ddf-focus-task[open]')
-        if (target) page.scrollTop += target.getBoundingClientRect().top - page.getBoundingClientRect().top
-          - (page.querySelector('.ddf-board-header')?.getBoundingClientRect().height ?? 0) - 12
+        if (target?.getClientRects().length) {
+          page.scrollTop += target.getBoundingClientRect().top - page.getBoundingClientRect().top - 12
+          target.querySelector('summary')?.focus({ preventScroll: true })
+        }
       }, [detailsOpen, focus.key, focusKey, selection.taskId])
       useEffect(() => {
         if (typeof document === 'undefined' || !detailsOpen || focus.key !== focusKey) return
-        const close = event => { if (event.key === 'Escape') { setDetailsOpen(false); drawerButtonRef.current?.focus() } }
+        const close = event => { if (event.key === 'Escape') { setDetailsOpen(false); focusProcessTab() } }
         document.addEventListener('keydown', close)
         return () => document.removeEventListener('keydown', close)
       }, [detailsOpen, focus.key, focusKey])
@@ -3924,23 +4393,44 @@ window.__ModuleLoader__.load({
             setArtifactCopy({ key: focusKey, path, status: 'copied' })
           } catch { setArtifactCopy({ key: focusKey, path, status: 'failed' }) }
         } },
-        member: selection.member, feedRef, drawerButtonRef, showLatest, history: selection.history,
+        onCopyText: async (tab, text, okMessage) => {
+          try {
+            if (typeof window.navigator?.clipboard?.writeText !== 'function') throw new Error('Clipboard unavailable')
+            await window.navigator.clipboard.writeText(text)
+            setCopyNotice({ key: focusKey, tab, status: 'copied', message: okMessage })
+          } catch { setCopyNotice({ key: focusKey, tab, status: 'failed', message: t('acc.copyFailed') }) }
+        },
+        copyNotice: copyNotice?.key === focusKey ? copyNotice : null,
+        activeTab: selection.tab,
+        onSelectTab: tab => {
+          if (tab !== 'process') setDetailsOpen(false)
+          updateFocus({ tab })
+        },
+        fileQuery: selection.fileQuery,
+        onFileQuery: fileQuery => updateFocus({ fileQuery }),
+        fileGrouped: selection.fileGrouped,
+        onToggleFileGrouped: () => updateFocus(current => ({ fileGrouped: !current.fileGrouped })),
+        showFullEvidence: selection.showFullEvidence,
+        onToggleFullEvidence: () => updateFocus(current => ({ showFullEvidence: !current.showFullEvidence })),
+        member: selection.member, feedRef, showLatest, history: selection.history,
         onMore: (member, firstId, count) => {
           const page = feedRef.current, anchor = page?.querySelector?.('[data-feed-entry]')
           historyScroll.current = page ? { key: focusKey, member, top: page.scrollTop, height: page.scrollHeight,
             anchor, anchorTop: anchor?.getBoundingClientRect().top } : null
           following.current.active = false; setShowLatest(true)
-          setFocus(previous => {
-            const current = previous.key === focusKey ? previous : selection
-            return { ...current, key: focusKey, history: { ...current.history, [member]: { firstId, count } } }
-          })
+          updateFocus(current => ({ history: { ...current.history, [member]: { firstId, count } } }))
         },
         onFeedScroll: event => { const element = event.currentTarget; following.current.active = element.scrollHeight - element.scrollTop - element.clientHeight < 48; setShowLatest(!following.current.active) },
         onLatest: () => { following.current.active = true; setShowLatest(false); if (feedRef.current) feedRef.current.scrollTop = feedRef.current.scrollHeight },
-        onMember: member => setFocus({ ...selection, key: focusKey, member }),
-        onOpenTask: taskId => { setFocus({ ...selection, key: focusKey, taskId }); setDetailsOpen(true) },
+        onMember: member => updateFocus({ member, tab: 'process' }),
+        onOpenTask: taskId => { updateFocus({ taskId, tab: 'process' }); setDetailsOpen(true) },
         selectedTask: selection.taskId, detailsOpen: focus.key === focusKey && detailsOpen,
-        onToggleDetails: () => { setFocus({ ...selection, key: focusKey }); setDetailsOpen(value => focus.key === focusKey ? !value : true) } })
+        onToggleDetails: () => {
+          const opening = focus.key !== focusKey || !detailsOpen
+          if (opening) updateFocus({ tab: 'process' })
+          else focusProcessTab()
+          setDetailsOpen(opening)
+        } })
     }
     /** Labelled diagnostics wrap independently at any conversation width. */
     function SessionAssessment({ t, session }) {
@@ -4038,7 +4528,7 @@ window.__ModuleLoader__.load({
       }, [refresh])
       const onRefresh = useCallback(async () => { setRefreshing(true); try { await refresh() } finally { if (alive.current) setRefreshing(false) } }, [refresh])
       const onDraft = patch => {
-        if (!config || config.locked || saving.current) return
+        if (!config || legacyLock || saving.current || config.locked && ('mode' in patch || 'threshold' in patch)) return
         if (!dirty.current) base.current = config
         const next = { ...draft, ...patch }
         dirty.current = !sameValue(next, draftOf(base.current)); setDraft(next); setSave({ status: 'idle', error: '' })
@@ -4057,13 +4547,16 @@ window.__ModuleLoader__.load({
       }
       const errors = configErrors(t, config, draft), errorCount = Object.keys(errors).length
       const invalidModels = MODEL_ROLES.filter(tier => modelProblem(draft.models?.[tier], catalogState))
-      const disabled = !config || config.locked === true || config.modelRouting !== 'roles' || config.reviewerModelPolicy !== 'dispatcher-snapshot' || save.status === 'saving'
+      const legacyLock = legacyConfigLock(config)
+      const disabled = !config || legacyLock || config.modelRouting !== 'roles' || config.reviewerModelPolicy !== 'dispatcher-snapshot' || save.status === 'saving'
       const onSave = async () => {
         if (disabled || saving.current || conflict || errorCount || (!sameValue(draft.mode, 'off') && invalidModels.length)) return
         saving.current = true; setSave({ status: 'saving', error: '' }); inFlight.current?.abort(); inFlight.current = null
         window.clearTimeout(savedTimer.current)
         try {
-          const saved = await postConfig({ ...draft, ...(base.current?.revision ? { revision: base.current.revision } : {}) })
+          const { mode, threshold, ...options } = draft
+          const policy = config.locked ? {} : { mode, ...(['auto', 'fixed'].includes(mode) ? { threshold } : {}) }
+          const saved = await postConfig({ ...options, ...policy, ...(base.current?.revision ? { revision: base.current.revision } : {}) })
           if (!alive.current) return
           dirty.current = false; base.current = saved; setConfig(saved); setDraft(draftOf(saved)); setConflict(null)
           modelHealth.publish(saved); setSave({ status: 'saved', error: '' }); setRefreshedAt(Date.now()); setRefreshError('')
@@ -4078,17 +4571,18 @@ window.__ModuleLoader__.load({
       const tabCount = key => key === 'policy' ? Number(Boolean(errors.threshold)) : key === 'limits' ? errorCount - Number(Boolean(errors.threshold)) : key === 'models' ? invalidModels.length : 0
       const source = config?.source?.kind ?? (config?.locked ? 'env' : config ? 'file' : null)
       const sourceText = source ? t('cfg.' + source) : t('cfg.sourceLoading')
-      const statusText = config?.locked ? t('cfg.readonly') : health.invalid.length && config?.mode !== 'off' ? t('nav.modelInvalid') : config ? t(config.mode === 'off' ? 'badge.off' : 'badge.on') : t('cfg.loading')
+      const statusText = legacyLock ? t('cfg.readonly') : health.invalid.length && config?.mode !== 'off' ? t('nav.modelInvalid')
+        : config ? t(config.mode === 'off' ? 'badge.off' : 'badge.on') : t('cfg.loading')
       const ready = Boolean(config), isDirty = dirty.current
-      const saveText = config?.locked ? t('cfg.readonly') : !ready ? t('cfg.loading') : conflict ? t('cfg.conflict') : errorCount ? fill(t('cfg.invalid'), { count: errorCount })
+      const saveText = legacyLock ? t('cfg.readonly') : !ready ? t('cfg.loading') : conflict ? t('cfg.conflict') : errorCount ? fill(t('cfg.invalid'), { count: errorCount })
         : save.status === 'saving' ? t('save.saving') : save.status === 'failed' ? t('save.failed') : save.status === 'saved' ? t('save.saved') : isDirty ? t('cfg.dirty') : t('cfg.clean')
       const savedDraft = draftOf(base.current), latestDraft = draftOf(conflict)
       const changedFields = conflict ? Object.keys(draft).filter(key => !sameValue(savedDraft[key], latestDraft[key]) || !sameValue(savedDraft[key], draft[key])) : []
       const displayValue = value => value && typeof value === 'object' ? JSON.stringify(value) : String(value ?? '—')
       const cardProps = { t, config, draft, onDraft, errors, disabled }
-      return h('div', { className: 'ddf-root ddf-settings', 'data-locked': config?.locked ? 'true' : 'false' }, h('style', null, CONFIG_STYLES),
+      return h('div', { className: 'ddf-root ddf-settings', 'data-locked': legacyLock ? 'true' : 'false' }, h('style', null, CONFIG_STYLES),
         h('header', { className: 'ddf-head' }, h('div', { className: 'ddf-heading' }, h('h1', { className: 'ddf-title' }, t('title')), h('p', { className: 'ddf-sub' }, t('cfg.subtitle'))),
-          h('div', { className: 'ddf-head-right' }, h('span', { className: 'ddf-badge', 'data-on': ready && config.mode !== 'off' && !config.locked ? 'true' : 'false', 'data-invalid': Boolean(health.invalid.length) && config?.mode !== 'off', role: 'status' }, h('span', { className: 'ddf-dot', 'aria-hidden': true }), statusText),
+          h('div', { className: 'ddf-head-right' }, h('span', { className: 'ddf-badge', 'data-on': ready && config.mode !== 'off' && !legacyLock ? 'true' : 'false', 'data-invalid': Boolean(health.invalid.length) && config?.mode !== 'off', role: 'status' }, h('span', { className: 'ddf-dot', 'aria-hidden': true }), statusText),
             h('span', { className: 'ddf-source', title: config?.file }, sourceText, config?.file ? ' · ' + config.file.split(/[\\/]/).at(-1) : ''))),
         h('div', { className: 'ddf-tabs', role: 'tablist', 'aria-label': t('config.title') }, ...CONFIG_TABS.map(key => h('button', {
           key, id: `ddf-tab-${key}`, type: 'button', className: 'ddf-tab', role: 'tab', 'data-on': tab === key, 'aria-selected': tab === key,
@@ -4102,7 +4596,7 @@ window.__ModuleLoader__.load({
             h('p', null, t(phase === 'error' ? 'cfg.loadHint' : 'view.hint')),
             phase === 'error' ? h('button', { type: 'button', className: 'ddf-btn ddf-btn-primary', onClick: onRefresh, disabled: refreshing }, t('cfg.retry')) : null,
             refreshError ? h('details', null, h('summary', null, t('cfg.loadDetails')), h('pre', null, refreshError)) : null) : null,
-          ready && config.locked ? h('div', { className: 'ddf-banner', 'data-kind': 'warn', role: 'note' }, t('cfg.locked'), h('code', null, config.source?.environmentValue || '')) : null,
+          ready && config.locked ? h('div', { className: 'ddf-banner', 'data-kind': 'warn', role: 'note' }, t(legacyLock ? 'cfg.lockedLegacy' : 'cfg.locked'), h('code', null, config.source?.environmentValue || '')) : null,
           ready && conflict ? h('div', { className: 'ddf-banner', 'data-kind': 'warn', role: 'alert' }, h('strong', null, t('cfg.conflict')), '：', t('cfg.conflictHint'),
             h('div', { className: 'ddf-actions' }, h('button', { type: 'button', className: 'ddf-btn', onClick: discard }, t('cfg.server')),
               h('button', { type: 'button', className: 'ddf-btn', onClick: keepEdits }, t('cfg.keep'))),
@@ -4123,13 +4617,13 @@ window.__ModuleLoader__.load({
           ready && refreshError ? h('div', { className: 'ddf-banner', 'data-kind': 'warn', role: 'status' }, t('cfg.stale'), h('details', null, h('summary', null, t('cfg.loadDetails')), h('pre', null, refreshError))) : null,
           ),
           ...CONFIG_TABS.map(key => h('div', { key, id: `ddf-panel-${key}`, role: 'tabpanel', 'aria-labelledby': `ddf-tab-${key}`, hidden: !ready || tab !== key },
-            key === 'policy' ? h(ConfigCard, cardProps) : key === 'limits' ? h(LimitConfig, cardProps) : key === 'models'
+            key === 'policy' ? h(ConfigCard, { ...cardProps, disabled: disabled || config?.locked }) : key === 'limits' ? h(LimitConfig, cardProps) : key === 'models'
               ? h(ExecutionConfig, { ...cardProps, catalogState, onRefreshModels }) : h(ConfigDiagnostics, { t, config })))),
         h('div', { className: 'ddf-savebar' }, h('div', { className: 'ddf-save-status', 'data-tone': save.status === 'failed' || errorCount ? 'failed' : save.status === 'saved' ? 'saved' : isDirty ? 'dirty' : '', role: 'status' }, h('span', { className: 'ddf-dot dot', 'aria-hidden': true }), saveText),
           h('span', { className: 'sep', style: { color: 'var(--border-l2)' } }, '·'),
           h('span', { className: 'ddf-effect-note' }, isDirty ? t('cfg.saveEffect') : t('cfg.poll')),
           h('div', { className: 'ddf-save-actions' }, h('button', { type: 'button', className: 'ddf-btn', disabled: disabled || !isDirty, onClick: discard }, t('cfg.discard')),
-            h('button', { type: 'button', className: 'ddf-btn ddf-btn-primary', disabled: disabled || Boolean(conflict) || errorCount > 0 || (draft.mode !== 'off' && invalidModels.length > 0), onClick: onSave }, config?.locked ? t('cfg.saveUnavailable') : save.status === 'saving' ? t('save.saving') : t('save.idle')))),
+            h('button', { type: 'button', className: 'ddf-btn ddf-btn-primary', disabled: disabled || Boolean(conflict) || errorCount > 0 || (draft.mode !== 'off' && invalidModels.length > 0), onClick: onSave }, legacyLock ? t('cfg.saveUnavailable') : save.status === 'saving' ? t('save.saving') : t('save.idle')))),
         h('footer', { className: 'ddf-foot' }, h('span', null, refreshedAt ? fill(t('footer.refreshed'), { time: clockTime(refreshedAt) }) : t('footer.never')),
           h('button', { type: 'button', className: 'ddf-text-button link', disabled: refreshing || saving.current, onClick: onRefresh }, t('footer.refresh')),
           config?.file ? h('span', { className: 'ddf-file', title: config.file }, t('file.label') + '：' + config.file) : null))
@@ -4160,21 +4654,26 @@ window.__ModuleLoader__.load({
       const [question] = pending.questions
       const [keep, cancel] = question.options
       const dialog = useRef(null), sending = useRef(false)
+      const [busy, setBusy] = useState(false)
       const [failed, setFailed] = useState(false)
       const { channel } = useSyncExternalStore(pending.subscribe, pending.getSnapshot)
       useEffect(() => {
         const node = dialog.current
-        node.showModal()
-        return () => node.close()
+        if (node && !node.open) node.showModal()
+        return () => { if (node?.open) node.close() }
       }, [])
-      const settle = label => {
+      const settle = async label => {
         if (sending.current || pending.getSnapshot().channel !== 'waterfall') return
         sending.current = true
+        setBusy(true)
         setFailed(false)
-        const response = label === undefined ? pending.dismiss() : pending.answer({ answers: [{ id: question.id, selected: [label] }] })
-        return response.catch(() => { sending.current = false; setFailed(true) })
+        try {
+          if (label === undefined) await pending.dismiss()
+          else await pending.answer({ answers: [{ id: question.id, selected: [label] }] })
+        } catch { setFailed(true) }
+        finally { sending.current = false; setBusy(false) }
       }
-      const disabled = channel !== 'waterfall'
+      const disabled = busy || channel !== 'waterfall'
       const titleId = `${question.id}-title`, detailId = `${question.id}-detail`
       return h('dialog', { className: 'ddf-cancel-dialog', ref: dialog, role: 'alertdialog', 'aria-labelledby': titleId,
         'aria-describedby': detailId, 'data-question-key': pending.key,
@@ -4201,7 +4700,7 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-delegation-first: dictionaries')
         const t = ctx.locale.bind(NS)
-        const progress = createChatProgress()
+        const progress = createChatProgress(t)
         ctx.effect(() => () => progress.dispose(), 'dsh-delegation-first: chat progress')
         const modelHealth = createModelHealth(ctx.modelDirectories.catalog)
         let focusTier
@@ -4274,8 +4773,10 @@ window.__ModuleLoader__.load({
           name: 'conversation.chat.turnTail', id: `${PANEL_ID}-issues`, order: 25, locale: NS,
           inject: () => ({ t }),
         }, ownerProps => h(ChatIssueNotice, {
+          key: typeof ownerProps?.useChat === 'function' ? 'host-chat' : 'legacy-chat',
           t: ownerProps?.t ?? t, sessionId: ownerProps?.sessionId, seq: ownerProps?.seq,
-          useChat: ownerProps?.useChat, openView: ownerProps?.openView, openFile: ownerProps?.openFile, progress,
+          useChat: typeof ownerProps?.useChat === 'function' ? ownerProps.useChat : undefined,
+          openView: ownerProps?.openView, openFile: ownerProps?.openFile, progress,
         })))
 
         // Put a compact, latest-reply-only progress summary beside the normal
@@ -4285,10 +4786,11 @@ window.__ModuleLoader__.load({
           name: 'conversation.chat.assistant-actions', id: `${PANEL_ID}-progress`, order: 25, locale: NS,
           inject: () => ({ t }),
         }, ownerProps => h(ChatProgressAction, {
+          key: typeof ownerProps?.useChat === 'function' ? 'host-chat' : 'legacy-chat',
           t: ownerProps?.t ?? t,
           sessionId: ownerProps?.sessionId,
           messageId: ownerProps?.messageId,
-          useChat: ownerProps?.useChat,
+          useChat: typeof ownerProps?.useChat === 'function' ? ownerProps.useChat : undefined,
           openView: ownerProps?.openView,
           progress,
         })))

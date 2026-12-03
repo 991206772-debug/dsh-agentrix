@@ -195,7 +195,8 @@ async function acceptedDelivery(options = {}, delivery = { summary: '文章及�
     if (exec.name === 'delegation_review') {
       exec.agent.session.append('assistant/message', { turn: 1, step: 1,
       message: { id: 'review-message', role: 'assistant', source: { kind: 'model', provider: 'local', model: 'parent' },
-        content: [{ type: 'text', text: '实际结果已核对，提交验收。' }, { type: 'tool-call', id: exec.callId, name: exec.name, arguments: JSON.stringify(exec.arguments) }] } })
+        content: [...(!options.noReviewText ? [{ type: 'text', text: '实际结果已核对，提交验收。' }] : []),
+          { type: 'tool-call', id: exec.callId, name: exec.name, arguments: JSON.stringify(exec.arguments) }] } })
       exec.agent.session.append('tool/call', { turn: 1, step: 1, callId: exec.callId, name: exec.name, arguments: JSON.stringify(exec.arguments) })
     }
     await options.beforeResult?.(exec, value)
@@ -324,6 +325,28 @@ test('a second plan in the same turn preserves and sends both accepted deliverie
   assert.equal(f.pending.length, 2)
 })
 
+test('both accepted stages stay attached to the same final reply after reload', async () => {
+  const f = await acceptedDelivery({ noReviewText: true }, null)
+  const firstArchive = f.snapshot().archive.id
+  const first = f.snapshot().delivery
+  assert.equal(first.anchorSeq, null)
+  await writeFile(path.join(f.directory, 'second.md'), '第二阶段')
+  await f.execute('delegation_plan', { goal: '继续本轮下一阶段', relation: 'continue', start: true,
+    decisionReason: '核对另一份产物。', tasks: [card('second', { outputs: ['second.md'] })] })
+  await f.complete(1, { stopReason: 'completed', output: [] })
+  const proof = await f.execute('delegation_verify', { taskId: 'second' })
+  await f.execute('delegation_review', { taskId: 'second', verdict: 'accept',
+    findings: [{ criterionId: 'C1', finding: '符合要求', evidence: [proof.results[0].ref] }] })
+  const second = f.snapshot().delivery
+  const { seq } = f.parent.session.append('assistant/message', { turn: 1, message: { content: [{ type: 'text', text: '两阶段完成' }] } })
+  await f.endTurn()
+  await f.emit('session/event', f.parent, { type: 'turn/end', seq: seq + 2, data: { turn: 1, reason: { kind: 'completed' } } })
+  await f.reload()
+  assert.equal((await f.engine.readArchive(firstArchive)).plan.delivery.anchorSeq, seq)
+  assert.deepEqual((await f.engine.readDeliveries(f.parent.id, seq)).map(item => item.receiptId), [first.receiptId, second.receiptId])
+  assert.equal((await f.engine.readDelivery(f.parent.id, seq)).receiptId, second.receiptId)
+})
+
 test('a legacy developer delivery is recognized without publishing a second native record', async () => {
   const f = await acceptedDelivery(), delivery = f.snapshot().delivery
   f.parent.session.append('developer/message', { turn: 1, step: 1, message: { id: delivery.messageId, role: 'developer',
@@ -359,6 +382,17 @@ test('inline delivery is restricted to planned outputs and failed acceptance can
   assert.equal(f.snapshot().delivery, undefined)
 })
 
+test('a bounded inline preview ends at a complete UTF-8 character', async () => {
+  const f = await fixture()
+  const file = path.join(f.directory, 'article.md')
+  const prefix = 'a'.repeat(128 * 1024 - 1)
+  await writeFile(file, prefix + '中文')
+  const delivery = await buildDelivery({ sessionId: f.parent.id, cwd: f.directory },
+    { id: 'preview', deliverables: [{ taskId: 'document', title: '正文', paths: [file] }] }, { inlineFiles: [file] })
+  assert.equal(delivery.documents[0].truncated, true)
+  assert.equal(delivery.documents[0].content, prefix)
+})
+
 test('inline delivery never resolves a missing project directory against the plugin process directory', async () => {
   const delivery = await buildDelivery({ sessionId: 'legacy-session', goal: '展示已验收文件' }, {
     id: 'legacy-receipt', outcome: 'completed', accepted: 1, total: 1, remaining: [],
@@ -366,6 +400,17 @@ test('inline delivery never resolves a missing project directory against the plu
   }, { inlineFiles: ['completion.js'] })
   assert.equal(delivery.documents[0].content, '')
   assert.match(delivery.documents[0].error, /工作目录/)
+})
+
+test('truncated argument recovery identifies the tail and lets the host handle exhausted or aborted retries', async () => {
+  const f = await fixture()
+  const failure = malformedArguments('delegation_plan', '{"goal":"' + 'x'.repeat(800) + 'TRUNCATED_HERE')
+  const recover = signal => f.emit('agent/request-error', { agent: f.parent, failure, signal }, () => 'handled downstream')
+  assert.equal(await recover(AbortSignal.abort()), 'handled downstream')
+  assert.deepEqual(await recover(), { kind: 'retry' })
+  assert.match(f.engine.requestContext('parent').argumentRecovery.excerpt, /TRUNCATED_HERE$/)
+  assert.deepEqual(await recover(), { kind: 'retry' })
+  assert.equal(await recover(), 'handled downstream')
 })
 
 test('malformed delegation arguments retry in the same coordinator with durable feedback before a plan exists', async () => {
@@ -996,7 +1041,7 @@ test('reload during notification retry persistence preserves the unsent retry an
   let sends = 0, captured = false, reloading
   f.parent.steer = message => { if (++sends === 1) throw new Error('temporary inbox failure'); steer(message) }
   fs.promises.writeFile = async (file, content, ...rest) => {
-    if (!captured && file === f.file + '.tmp') {
+    if (!captured && file.startsWith(f.file + '.') && file.endsWith('.tmp')) {
       const notice = JSON.parse(content).plans[0]?.tasks[0].resultNotification
       if (notice?.attempts === 2 && notice.status === 'pending') { captured = true; await release.promise }
     }
@@ -1215,7 +1260,7 @@ test('checkpoint evidence feedback identifies the wrong type and real call ids s
 })
 
 test('three consecutive checkpoint evidence errors suspend only checkpoints and notify the original coordinator once', async () => {
-  const f = await fixture({ scopedTools: true }); await f.plan([card('a')]); await f.execute('delegation_run')
+  const f = await fixture({ scopedTools: true }); await f.plan([card('a', { writes: ['result.txt'] })]); await f.execute('delegation_run')
   const child = f.children[0], restrictions = []
   child.ctx.tools.restrict = ({ deny }) => { restrictions.push([...deny]); return () => {} }
   f.ctx.tools.view = () => ({ restrictableNames: ['read', 'write', 'delegation_checkpoint', 'delegation_report'] })
@@ -1230,7 +1275,7 @@ test('three consecutive checkpoint evidence errors suspend only checkpoints and 
   assert.ok(!restrictions.at(-1).includes('delegation_report'))
   assert.ok(!restrictions.at(-1).includes('write'))
   assert.match(f.engine.guardChild({ agent: child, name: 'delegation_checkpoint' }), /暂.*delegation_report/)
-  assert.equal(f.engine.guardChild({ agent: child, name: 'write' }), undefined)
+  assert.equal(f.engine.guardChild({ agent: child, name: 'write', arguments: { file_path: 'result.txt' } }), undefined)
   await assert.rejects(f.checkpoint(0, { ...args, evidence: ['valid-proof'] }), /暂.*delegation_report/)
   assert.equal(f.snapshot().tasks[0].supervision.checkpointRecovery.failures, 3)
   await waitFor(() => f.parent.injected.some(message => message.source.kind === 'delegation-supervision'))
@@ -2672,6 +2717,30 @@ test('new tasks cannot omit structured reports while legacy complex tasks retain
   assert.equal(legacy.calls.length, 1)
 })
 
+test('read-only inspection treats a quoted directory as data and stays in the session workspace', async () => {
+  const f = await fixture()
+  const workspace = path.join(f.directory, 'workspace')
+  const quoted = path.join(workspace, "用户‘的’目录'")
+  const outside = path.join(f.directory, 'outside')
+  await mkdir(quoted, { recursive: true })
+  await mkdir(outside)
+  await symlink(outside, path.join(workspace, 'linked'), process.platform === 'win32' ? 'junction' : 'dir')
+  f.parent.session.header.cwd = workspace
+  const calls = []
+  f.ctx.tools.execute = async exec => {
+    calls.push(exec)
+    return { isError: false, value: { exitCode: 0 }, content: [] }
+  }
+  const result = await f.execute('delegation_inspect', { operation: 'list', directory: quoted })
+  assert.equal(result.passed, true)
+  assert.equal(result.directory, quoted)
+  assert.doesNotMatch(calls[0].arguments.command, /[‘’]/u)
+  for (const directory of [outside, 'linked']) {
+    await assert.rejects(f.execute('delegation_inspect', { operation: 'list', directory }), /会话.*范围|工作区/)
+  }
+  assert.equal(calls.length, 1)
+})
+
 test('preparation tools use exact native permits and keep notes in the current request directory', async () => {
   const source = { messageId: 'request-1', text: '检查业务代码' }
   const f = await fixture({ source })
@@ -2837,8 +2906,17 @@ test('failed child cleanup cannot be bypassed by retry and successful explicit d
   await waitFor(() => f.snapshot().tasks[0].status === 'failed')
   await tick()
   assert.equal(f.snapshot().tasks[0].release.status, 'failed')
+  const checkOldChild = () => {
+    const child = f.children[0]
+    assert.match(f.engine.guardChild({ agent: child, name: 'edit', arguments: { file_path: 'result.txt' } }), /清理|停止/)
+    assert.throws(() => f.emit('llm/stream', { sessionId: child.id, provider: 'local', model: 'other' },
+      () => assert.fail('model request from an unreleased child')), /清理|停止/)
+  }
+  checkOldChild()
   await assert.rejects(f.execute('delegation_control', { taskId: 'a', action: 'retry', message: '服务已恢复。' }), /清理|stop/)
   assert.equal(f.pending.length, 1)
+  await f.reload()
+  checkOldChild()
   f.ctx.subagents.drainChildren = async () => {}
   await f.execute('delegation_control', { taskId: 'a', action: 'stop', reason: '清理旧执行后恢复原任务。' })
   assert.equal(f.snapshot().tasks[0].release.status, 'drained')
@@ -3078,6 +3156,22 @@ test('an explicit native allowlist blocks both discovery and dispatch before spe
   assert.equal(f.snapshot().tasks[0].issue.code, models.issue.code)
 })
 
+test('model discovery uses the latest persisted and live session authorization', async () => {
+  const route = [{ provider: 'local', model: 'cheap' }]
+  const f = await fixture({ allowedModels: route })
+  const changePolicy = (allowedModels, emit = true) => {
+    const data = { allowedModels }
+    const { seq } = f.parent.session.append('subagent/model-selection-policy', data)
+    if (emit) f.emit('session/event', { id: f.parent.id }, { type: 'subagent/model-selection-policy', seq, data })
+  }
+  changePolicy([{ provider: 'local', model: 'parent' }], false)
+  assert.equal((await f.execute('delegation_models')).issue?.code, 'MODEL_ROUTE_UNAUTHORIZED')
+  changePolicy(route)
+  assert.equal((await f.execute('delegation_models')).passed, true)
+  changePolicy([])
+  assert.equal((await f.execute('delegation_models')).issue?.code, 'MODEL_ROUTE_UNAUTHORIZED')
+})
+
 test('managed discovery preserves model resolution errors and does not claim an actual request', async () => {
   const f = await fixture({ models: { worker: { provider: 'retired', model: 'old' } } })
   const models = await f.execute('delegation_models')
@@ -3299,6 +3393,14 @@ test('optional archive failures do not prevent dispatch or lose persisted accept
   const stored = JSON.parse(await readFile(f.file, 'utf8')).plans[0]
   assert.equal(stored.tasks[0].status, 'accepted')
   assert.ok(stored.tasks[0].review.findings[0].evidence.length)
+  await f.reload()
+  await unlink(archive.directory)
+  await f.reload()
+  const readEvents = async () => (await readFile(path.join(archive.directory, 'events.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+  const events = await readEvents()
+  for (const type of ['task.dispatched', 'task.verified', 'task.accepted']) assert.equal(events.filter(event => event.type === type).length, 1)
+  await f.reload()
+  assert.deepEqual(await readEvents(), events, 'reload does not append the same archived event twice')
 })
 
 test('acceptance can retry after its preparation save fails, without a stale confirmation lock', async () => {
@@ -4152,7 +4254,7 @@ test('continuous model output without new evidence requests one progress review 
 
 test('an active tool and new read evidence do not trigger a no-new-evidence inquiry', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
-  const f = await fixture(); await f.plan([card('a')]); await f.execute('delegation_run')
+  const f = await fixture(); await f.plan([card('a', { writes: ['result.txt'] })]); await f.execute('delegation_run')
   const child = f.children[0]
   t.mock.timers.tick(9 * 60_000)
   assert.equal(f.engine.guardChild({ agent: child, name: 'pwsh', callId: 'long-tool' }), undefined)
@@ -4534,6 +4636,34 @@ test('coordinator executes declared independent writes with a single expiring na
   assert.equal(calls.length, 1)
 })
 
+test('coordinator and worker file tools enforce protected paths for every edit target', async () => {
+  const f = await fixture()
+  f.parent.session.header.cwd = f.directory
+  const protectedDir = path.join(f.directory, 'task files')
+  await mkdir(protectedDir)
+  await symlink(protectedDir, path.join(f.directory, 'alias'), process.platform === 'win32' ? 'junction' : 'dir')
+  await f.plan([card('editing', { writes: ['task files/{result,summary}.md'] }), card('reading')])
+  await f.execute('delegation_run')
+  const check = (name, args) => f.engine.coordinatorWriteBlock({ agent: f.parent, name, arguments: args })
+  assert.match(check('edit', { file_path: 'alias/result.md' }), /重叠/)
+  if (process.platform === 'win32') {
+    assert.match(check('edit', { file_path: path.toNamespacedPath(path.join(protectedDir, 'result.md')) }), /重叠/)
+  }
+  assert.match(check('apply_patch', { patch: '*** Begin Patch\n*** Update File: unrelated.txt\n*** Move to: alias/result.md\n*** End Patch' }), /重叠/)
+  assert.match(check('multi_edit', { edits: [{ file_path: 'unrelated.txt' }, { file_path: 'alias/summary.md' }] }), /重叠/)
+  assert.match(check('apply_patch', {}), /确认.*路径/)
+  assert.equal(check('edit', { file_path: 'unrelated.txt' }), undefined)
+  const child = (index, name, args) => f.engine.guardChild({ agent: f.children[index], name, arguments: args })
+  assert.equal(child(0, 'write', { file_path: 'alias/result.md' }), undefined)
+  assert.match(child(0, 'write', { file_path: 'task files/unrelated.md' }), /写入范围/)
+  assert.match(child(1, 'write', { file_path: 'unrelated.txt' }), /写入范围/)
+  assert.match(child(1, 'pwsh', { command: 'Get-Location' }), /只读/)
+  f.emit('session/event', f.parent, { type: 'user/message', data: { id: 'independent-input', source: { kind: 'user' },
+    content: [{ type: 'text', text: '处理另一项需求' }] } })
+  await f.execute('delegation_decide', { relation: 'new', messageId: 'independent-input', mode: 'direct', reason: '另一个独立需求。' })
+  assert.match(check('pwsh', { command: 'Get-Location' }), /原计划|普通 Shell/)
+})
+
 test('coordinator declared writes reject junction aliases of protected files', async () => {
   const f = await fixture(); f.parent.session.header.cwd = f.directory
   const docs = path.join(f.directory, 'docs'), alias = path.join(f.directory, 'app')
@@ -4821,6 +4951,68 @@ test('artifact freshness checks keep concurrent acceptance from replacing the sa
     await first; await duplicate
     assert.equal(f.snapshot().tasks[0].status, 'accepted')
   } finally { release.resolve(); fs.promises.open = original; syncBuiltinESMExports() }
+})
+
+test('another task cannot assume an unconfirmed acceptance has passed', async () => {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers()
+  const f = await fixture({ async beforeResult(exec) {
+    if (exec.name === 'delegation_review' && exec.arguments.taskId === 'first') {
+      entered.resolve()
+      await release.promise
+    }
+  } })
+  f.parent.session.header.cwd = f.directory
+  const output = path.join(f.directory, 'result.txt')
+  await writeFile(output, 'verified')
+  await f.plan([card('first'), card('second')]); await f.execute('delegation_run')
+  await f.complete(0, { stopReason: 'completed', output: [] })
+  await f.complete(1, { stopReason: 'completed', output: [] })
+  const args = async taskId => ({ taskId, verdict: 'accept', findings: [{ criterionId: 'C1', finding: '验证通过',
+    evidence: [(await f.execute('delegation_verify', { taskId })).results[0].ref] }] })
+  const firstArgs = await args('first'), secondArgs = await args('second')
+  const first = f.execute('delegation_review', firstArgs)
+  await entered.promise
+  try {
+    await assert.rejects(f.execute('delegation_review', secondArgs), /验收.*确认/)
+    await writeFile(output, 'modified')
+  } finally { release.resolve(); await first }
+  assert.equal(f.snapshot().completion, null)
+  assert.deepEqual(f.snapshot().tasks.map(task => task.status), ['review', 'review'])
+})
+
+test('a blocked acceptance write in one session does not hold unrelated tool calls', async () => {
+  const f = await fixture()
+  const other = { ...f.parent, id: 'other-coordinator', injected: [] }
+  const get = f.ctx.get.bind(f.ctx)
+  f.ctx.get = name => name === 'agents' ? { get: id => id === other.id ? other : get(name).get(id), list: () => [...get(name).list(), other] } : get(name)
+  await f.plan([card('a')]); await f.execute('delegation_run')
+  await f.complete(0, { stopReason: 'completed', output: [] })
+  const proof = await f.execute('delegation_verify', { taskId: 'a' })
+  await waitFor(() => f.snapshot().tasks[0].resultNotification?.status === 'delivered')
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(), original = fs.promises.writeFile
+  fs.promises.writeFile = async (file, content, ...rest) => {
+    if (file.startsWith(f.file + '.') && JSON.parse(content).plans[0]?.tasks[0].status === 'accepted') {
+      entered.resolve()
+      await release.promise
+      throw new Error('isolated acceptance write failure')
+    }
+    return original(file, content, ...rest)
+  }
+  syncBuiltinESMExports()
+  const accepting = assert.rejects(f.execute('delegation_review', { taskId: 'a', verdict: 'accept',
+    findings: [{ criterionId: 'C1', finding: '实际结果已核对', evidence: [proof.results[0].ref] }] }), /isolated acceptance write failure/)
+  let timer
+  try {
+    await entered.promise
+    const result = await Promise.race([f.execute('delegation_models', {}, other),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('unrelated tool waited for another session')), 1000) })])
+    assert.equal(result.passed, true)
+  } finally {
+    release.resolve(); clearTimeout(timer)
+    try { await accepting } finally { fs.promises.writeFile = original; syncBuiltinESMExports() }
+  }
+  assert.equal(f.snapshot().tasks[0].status, 'review')
+  assert.equal(f.snapshot().completion, null)
 })
 
 test('an output changed during acceptance confirmation cannot publish a completed receipt', async () => {

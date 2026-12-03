@@ -102,7 +102,7 @@ try {
   apply(ctx)
   await until(() => routes.has('/dsh-delegation-first/api/state'), 'plugin ready')
   await state()
-  await routes.get('/dsh-delegation-first/api/config')({ method: 'POST', async *[Symbol.asyncIterator]() {
+  await routes.get('/dsh-delegation-first/api/config')({ method: 'POST', headers: { 'content-type': 'application/json' }, async *[Symbol.asyncIterator]() {
     yield Buffer.from(JSON.stringify({ models: { worker: { provider: 'scripted', model: 'worker' } } }))
   } }, { writeHead(code) { assert.equal(code, 200) }, end() {} })
   handle = await ctx.agents.create({ sessionId: 'root', meta: { cwd: directory }, agentOptions: { provider: 'scripted', model: 'coordinator' } })

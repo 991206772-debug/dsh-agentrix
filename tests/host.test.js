@@ -80,9 +80,10 @@ export async function host(mode) {
       return run(0)
     },
     result(name, result, id = 'call') { emit('tools/result', { name, callId: id, agent }, result) },
-    async request(method, body) {
+    async request(method, body, headers = {}, input) {
       let status, payload
-      await routes.get('/dsh-delegation-first/api/config')({ method, async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify(body)) } },
+      await routes.get('/dsh-delegation-first/api/config')({ method, headers: { host: 'localhost:4321', 'content-type': 'application/json', ...headers },
+        async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify(body)) }, ...input },
         { writeHead(code) { status = code }, end(text) { payload = JSON.parse(text) } })
       return { status, payload }
     },
@@ -1185,6 +1186,10 @@ test('history and archive routes expose saved tasks, Markdown downloads, and rea
     assert.equal(download.status, 200)
     assert.match(download.headers['content-disposition'], /attachment/)
     assert.equal(download.text, archive.body.markdown)
+    const index = (await h.request('GET')).payload.file.replace(/\.json$/, '.runs.archive/index')
+    const corruptId = '2099-01-01T00-00-00-000Z-00000000-0000-0000-0000-000000000000'
+    await writeFile(path.join(index, corruptId + '.json'), '{"incomplete":')
+    assert.deepEqual((await request('/dsh-delegation-first/api/history')).body.items.map(item => item.id), [id])
     assert.equal((await request('/dsh-delegation-first/api/archive?id=..%2Fconfig')).status, 400)
     assert.equal((await request('/dsh-delegation-first/api/history?before=..')).status, 400)
     const missing = await request('/dsh-delegation-first/api/archive?id=2000-01-01T00-00-00-000Z-00000000-0000-0000-0000-000000000000')
@@ -1364,6 +1369,7 @@ test('turn counters reset together while cumulative policy interceptions retain 
 test('a read-only baseline and three planning notes remain usable after an explicit direct-operation budget is spent', async () => {
   process.env.DSH_DELEGATION_FIRST = '1'
   const h = await host(); await h.state(); h.turn('你评审下代码，看看是否可以优化')
+  h.agent.session = { header: { cwd: home } }
   await h.decide()
   try {
     assert.equal(h.call('pwsh', 'initial-baseline'), undefined)
@@ -1410,6 +1416,61 @@ test('saving a stale provider explains the fix and preserves the saved configura
   assert.equal((await h.request('POST', { mode: 'off', models: { routine: { provider: 'retired', model: 'cheap' }, complex: null } })).status, 200,
     'an invalid model must not prevent the user from turning delegation off')
   await h.close()
+})
+
+test('configuration accepts same-origin JSON and rejects foreign or non-JSON writes', async () => {
+  const h = await host(); await h.state()
+  try {
+    assert.equal((await h.request('POST', { maxParallel: 3 }, { 'content-type': 'text/plain' })).status, 415)
+    assert.equal((await h.request('POST', { maxParallel: 3 }, { origin: 'http://localhost:9999' })).status, 403)
+    assert.equal((await h.request('POST', { maxParallel: 3 }, { 'sec-fetch-site': 'cross-site' })).status, 403)
+    assert.equal((await h.request('POST', { maxParallel: 3 }, { origin: 'http://localhost:4321' })).status, 200)
+  } finally { await h.close() }
+})
+
+test('a slow configuration request body does not block a later complete save', async () => {
+  const h = await host(); await h.state()
+  const entered = Promise.withResolvers(), release = Promise.withResolvers()
+  const slow = h.request('POST', { maxParallel: 3 }, {}, {
+    async *[Symbol.asyncIterator]() { entered.resolve(); await release.promise; yield Buffer.from('{"maxParallel":3}') },
+  })
+  await entered.promise
+  let timer
+  try {
+    const saved = await Promise.race([h.request('POST', { maxParallel: 4 }),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('complete request was blocked by an unfinished body')), 1000) })])
+    assert.equal(saved.status, 200)
+  } finally {
+    clearTimeout(timer)
+    release.resolve(); await slow; await h.close()
+  }
+})
+
+test('environment pins only the policy and numeric zero is a fixed budget', async () => {
+  const h = await host('0'); await h.state()
+  try {
+    const initial = (await h.request('GET')).payload
+    assert.equal(initial.mode, 'fixed')
+    assert.equal(initial.threshold, 0)
+    assert.equal(initial.locked, true)
+    assert.equal((await h.request('POST', { mode: 'off' })).status, 409)
+    const saved = await h.request('POST', { maxParallel: 3, models: { worker: { provider: 'local', model: 'cheap' } } })
+    assert.equal(saved.status, 200)
+    assert.equal(saved.payload.maxParallel, 3)
+    assert.equal(saved.payload.models.worker.model, 'cheap')
+    assert.equal(saved.payload.mode, 'fixed')
+  } finally { await h.close() }
+})
+
+test('blank threshold cannot silently change a stored budget', async () => {
+  delete process.env.DSH_DELEGATION_FIRST
+  const h = await host(); await h.state()
+  try {
+    assert.equal((await h.request('POST', { mode: 'fixed', threshold: '' })).status, 400)
+    const saved = await h.request('POST', { mode: 'off' })
+    assert.equal(saved.status, 200)
+    assert.equal(saved.payload.threshold, 2)
+  } finally { await h.close() }
 })
 
 test('configuration exposes authoritative ranges and rejects stale or concurrent revision saves', async () => {

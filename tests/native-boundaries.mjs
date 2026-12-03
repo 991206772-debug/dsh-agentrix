@@ -149,7 +149,7 @@ try {
   apply(ctx)
   await until(() => routes.has('/dsh-delegation-first/api/state'), 'plugin routes')
   await state()
-  await routes.get('/dsh-delegation-first/api/config')({ method: 'POST', async *[Symbol.asyncIterator]() {
+  await routes.get('/dsh-delegation-first/api/config')({ method: 'POST', headers: { 'content-type': 'application/json' }, async *[Symbol.asyncIterator]() {
     yield Buffer.from(JSON.stringify({ maxParallel: scenario === 'queue-write' ? 4 : 1, models: { worker: { provider: 'scripted', model: 'low-worker' } } }))
   } }, { writeHead(code) { assert.equal(code, 200) }, end() {} })
   async function create(id) {
@@ -181,7 +181,7 @@ try {
   }
   await until(async () => Boolean(planOf(await state())?.completion), 'formal receipt')
   const plan = planOf(await state())
-  assert.equal((await state()).coordinationPolicyVersion, 5)
+  assert.equal((await state()).coordinationPolicyVersion, 7)
   assert.equal(plan.completion.outcome, scenario === 'queue-cancel' ? 'cancelled' : 'completed')
   assert.equal(plan.recovery.used, 0)
   assert.equal(plan.activationBudget.used, scenario === 'queue-cancel' ? 0 : 1)

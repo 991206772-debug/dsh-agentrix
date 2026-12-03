@@ -20,7 +20,7 @@ auto 未托管普通操作无需先取得判断许可，漏记不会拦截或额
 | --- | --- |
 | `delegation_models` | 与派发共用托管模型授权和解析检查；默认检查后续执行模型，可选 role: reviewer；taskId 查看启动快照，检查通过不代表服务商已响应 |
 | `delegation_decide` | 主控提供 `relation: new/continue/update/question`；新需求或方案变化时提供 `mode: direct/delegate` 和非空 `reason`（最多 500 字）。多条待关联消息须给真实 `messageId` |
-| `delegation_inspect` | `operation: list/git_status/runtime_versions`，可指定 `directory`；通过原生工具管线运行固定的只读检查。目录/Git 每次最多显示 200 项；版本检查固定查询 Node、Python、Docker，返回各项是否可用及版本，不查询容器状态 |
+| `delegation_inspect` | `operation: list/git_status/runtime_versions`，通过原生工具管线运行固定的只读检查。可指定当前会话工作区内的 `directory`。目录/Git 每次最多显示 200 项。版本检查固定查询 Node、Python、Docker，返回各项是否可用及版本 |
 | `delegation_execute` | 托管期间主控在独立范围执行 `pwsh/bash`。提供原生 `arguments`（含已存在的 `workdir`）和非空 `writes`。相对 writes 基于 workdir，允许创建尚不存在的子目录。写入范围须独立于本计划的全部子任务。每次执行一条，后台作业结束后才释放执行位置。结果单独报告 |
 | `delegation_note` | `kind: task_plan/findings/progress` 和 `content`；保存本会话本需求的专用记录并返回路径，最多 64 KiB |
 | `delegation_plan` | 有待关联消息时 `decisionReason` 必填；从 direct 改为 delegate 用 `relation:update` 并在派发前简短说明理由。`start:true` 一次记录、建计划并派发；省略 start 或填 false 仍仅保存。子工程用 `directory` 明确工程目录 |
@@ -28,7 +28,7 @@ auto 未托管普通操作无需先取得判断许可，漏记不会拦截或额
 | `delegation_wait` | 等待现有任务的报告、后台作业结果、故障或用户新消息；原代理继续运行，不轮询模型、不消耗纠偏次数 |
 | `delegation_status` | 无计划也可查询当前消息；默认摘要；taskId、detail:full 返回单任务完整报告和证据；messageId、detail:full 返回本会话消息原文，不能混用任务参数 |
 | `delegation_checkpoint` | 长调查、阶段转换或阻塞时记录结论；evidence 为 1~8 个本执行者本次成功工具的 callId 字符串，不接受对象、结果说明或 jobId。可选 requestReview:true 请原主控核对；短任务直接交报告 |
-| `delegation_control` | `steer` 纠偏、`stop` 取消且必须提供原因、`retry` 有依据地重试；正常返回无需 stop |
+| `delegation_control` | `steer` 向原执行者补充或纠偏，`acknowledge` 记录对补充消息的答复，`stop` 停止单项任务并说明原因，`retry` 按失败原因重试。正常返回的任务可直接验收 |
 | `delegation_verify` | 按顺序执行检查。转后台时返回 `running`，插件收到退出结果后回填原检查项，下一次批量验证从未执行的步骤继续。可用 `checkIndex` 重验单项 |
 | `delegation_report` | 当前执行者或审查者提交身份绑定的完整报告，工具确认后自动结束，主控不能代报 |
 | `delegation_audit` | 请求独立审查；reviewPolicy 为 independent 时必须审查，未指定时兼容 complex 自动审查；失败后须给出原因处理说明才重试 |
@@ -140,7 +140,7 @@ delegation_verify({taskId: 'login-tests', checkIndex: 1})
 
 宿主可能先显示模型文字再触发结束检查，无法保证撤回已经显示的错误句子。完成标签与最终交付结论以程序回执为准，不匹配模型措辞判断成功。
 
-协议 2 的计划没有 `plan.completion` 时，聊天输入框上方持续显示“尚未完成”及执行中、待验收等真实状态；回复旁扩展区可用时同步显示。验收页同时列出尚未解决的操作问题。`/api/state` 返回 `coordinationPolicyVersion: 2`、验收页显示“协作执行策略已生效（v2）”，才表示当前宿主进程已加载本轮修复；旧策略显示等待加载。仅更新源码不代表已经生效，等待自然加载，不强制重启已有任务。
+协议 2 的计划没有 `plan.completion` 时，聊天输入框上方持续显示“尚未完成”及执行中、待验收等状态。回复旁扩展区可用时同步显示，验收页也会列出尚未解决的操作问题。运行中的宿主通过 `/api/state` 返回 `coordinationPolicyVersion:7` 和 `runtimeBuild`。可在验收页的运行诊断核对当前实际加载的版本。
 
 ### 持续执行与监督
 
@@ -223,11 +223,13 @@ delegation_verify({taskId: 'login-tests', checkIndex: 1})
 ## HTTP 接口
 
 - `GET /dsh-delegation-first/api/config`：配置。
-- `POST /dsh-delegation-first/api/config`：保存模式、预算、并发、执行次数、运行时间提醒与模型。
+- `POST /dsh-delegation-first/api/config` 保存模式、预算、执行限制与模型。请求使用同源 `application/json`。设置了 `DSH_DELEGATION_FIRST` 时，模式与预算由环境变量固定，执行限制与模型仍可保存。值 `0` 表示固定预算为零，`off` 或 `false` 表示关闭。
 - `GET /dsh-delegation-first/api/state?sessionId=<会话编号>`：仅返回指定会话的计数、计划、需求来源、模型、验证和辅助档案提示。省略参数保留旧版全局读取兼容。
 - `GET /dsh-delegation-first/api/history?before=<档案编号>`：按创建时间倒序读取历史索引，最多 20 条；返回 `next` 游标。
 - `GET /dsh-delegation-first/api/archive?id=<档案编号>`：读取指定任务快照和 Markdown 摘要。
 - 同一档案接口加 `format=markdown`：下载摘要。接口只接受生成的档案编号，不接受文件路径。
+- `GET /dsh-delegation-first/api/events?sessionId=<会话编号>` 订阅会话状态变更通知。收到通知后通过 `/api/state` 读取状态。
+- `GET /dsh-delegation-first/api/delivery?sessionId=<会话编号>&seq=<回复序号>` 返回对应回复的 `deliveries`，同时保留旧版客户端读取的 `delivery` 字段。
 
 路由仍通过 `ctx.inject(['webServer'], registerRoutes)` 等待服务就绪后注册，避免启动顺序造成的 404。
 
@@ -263,7 +265,14 @@ GET /dsh-delegation-first/api/state 返回 runtimePolicyVersion:4、supervisionP
 
 ## 执行中的补充与服务错误
 
-“任务验收”页是当前会话的只读验收档案，只展示当前需求，不提供输入框、签收或派发操作。页头由「本次需求」眉标、需求标题、状态徽标、会话/需求消息/回执元信息和动作组成；首屏结论卡按状态给出结论、回执号、交付文件、验收依据或未完成项、下一步，已完成和部分完成时可一键复制结论。下方四个折叠依次是任务与证据、主控判断与执行安排、验收回执详情、运行诊断；任务卡按「验收标准 → 实际验证 → 结论」三列展示，并使用原生手风琴（默认展开第一项，轮询不重置用户开合）。协作动态置底，默认收起（直接执行态展开），保留成员筛选、最近 20 条与“查看更多”。整页共用一条 880px 内容列与一条纵向滚动条；直接执行、尚无需求记录也有结论卡，不再以“当前没有托管子代理计划”作为主区说明。页面状态由 acceptanceViewOf 单一派生，页头、结论卡、下一步和任务列表不会互相矛盾。切换需求后重置成员筛选、展开范围和详情，不把上个需求的执行活动混入新需求。阅读旧记录时保留滚动位置，可用“回到最新活动”继续跟随更新。
+“任务验收”页是当前需求的只读档案。结论卡显示回执、验收进度和下一步，已完成或部分完成时可复制结论。页签随当前记录显示。
+
+- 「任务与核对」逐条展示验收标准、实际验证和结论。打开任务详情可查看报告和执行活动。
+- 「交付文件」按目录分组，支持筛选文件名或路径和复制结果。
+- 「验收依据」列出验证摘要，可展开原始输出、查看和复制完整证据 ID。
+- 「过程与回执」展示主控判断、回执和协作动态，可按成员筛选、查看更多或回到最新活动。
+
+切换需求时重置详情和筛选。补充需求和控制操作在 DSH 原对话进行。
 
 每个执行者的计划交付文件与执行报告、独立审查者的审查报告分别列出，不再藏在技术详情中。聊天任务手风琴、验收页的成员视图、结论卡与任务卡均可查看文件位置并复制路径或结论。相对交付路径按该计划的项目工作目录定位；缺少完整目录时保留原路径并说明。计划路径不表示文件已经生成，已提交报告也不表示已验收；没有记录的路径明确显示未记录，不补造交付物。
 

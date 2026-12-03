@@ -80,11 +80,12 @@ class Adapter extends LlmAdapter {
     else if (task.status === 'review') block = tool('delegation_review', { taskId: 'a', verdict: 'accept', findings: [{
       criterionId: 'C1', finding: '实际读取结果符合要求', evidence: [task.checks[0].result.ref],
     }] })
+    else if (task.status === 'accepted') block = { type: 'text', text: '已读取并核对隔离文件，内容符合要求。' }
     else throw new Error('Unexpected task status: ' + task.status)
     yield { type: 'block-start', index: 0, blockType: block.type }
     yield { type: 'block-end', index: 0, block }
     yield { type: 'usage', usage: { inputTokens: 20, outputTokens: 5 } }
-    yield { type: 'finish', reason: { kind: 'tool-calls' } }
+    yield { type: 'finish', reason: { kind: block.type === 'text' ? 'stop' : 'tool-calls' } }
   }
 }
 try {
@@ -107,7 +108,7 @@ try {
   if (cancel) ctx.on('agent/request-error', async (payload, next) => { payload.agent.cancel({ kind: 'user' }); return next() }, { global: true, prepend: true })
   await until(() => routes.has('/dsh-delegation-first/api/state'), 'plugin ready')
   await state()
-  await routes.get('/dsh-delegation-first/api/config')({ method: 'POST', async *[Symbol.asyncIterator]() {
+  await routes.get('/dsh-delegation-first/api/config')({ method: 'POST', headers: { 'content-type': 'application/json' }, async *[Symbol.asyncIterator]() {
     yield Buffer.from(JSON.stringify({ models: { worker: { provider: 'scripted', model: 'worker' } } }))
   } }, { writeHead(code) { assert.equal(code, 200) }, end() {} })
   handle = await ctx.agents.create({ sessionId: 'root', meta: { cwd: directory }, agentOptions: { provider: 'scripted', model: 'coordinator' } })

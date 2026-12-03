@@ -1,4 +1,5 @@
 import { lstat, mkdir, open, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises'
+import { realpathSync } from 'node:fs'
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { createTaskRecords } from './task-records.js'
@@ -21,6 +22,8 @@ const COORDINATOR_TOOLS = new Set(['delegation_models', 'delegation_decide', 'de
 const EXECUTOR_TOOLS = new Set(['delegation_checkpoint', 'delegation_report'])
 const ARGUMENT_RECOVERY_LIMIT = 2
 const REVIEW_TOOLS = new Set(['read', 'grep', 'glob', ...EXECUTOR_TOOLS])
+const FILE_WRITES = new Set(['write', 'edit', 'apply_patch', 'multi_edit', 'notebook_edit', 'str_replace_editor'])
+const CHILD_CLEANUP_BLOCK = '[DSH Agentrix] 旧子代理正在停止或等待清理，已暂停模型和工具调用。'
 const MAX_PLANS = 12
 const MAX_TASKS = 16
 const MIN_ACTIVATIONS = 1
@@ -42,6 +45,7 @@ const activeCommands = plan => [
   ...plan.tasks.flatMap(task => task.checks.flatMap(check => commandActive(check.command) ? [{ command: check.command, task, check }] : [])),
 ]
 const modelRole = task => task.role === 'reviewer' ? 'reviewer' : 'worker'
+const isSubagentHeader = header => Boolean(header?.origin === 'subagent' || header?.parentSession || Number(header?.delegationDepth) > 0)
 const targetKey = (plan, task) => `${plan.sessionId}:${task.id}${task.role === 'reviewer' ? ':reviewer' : ''}`
 const clone = value => JSON.parse(JSON.stringify(value))
 const brief = (value, limit = 3000) => String(value ?? '').slice(0, limit)
@@ -67,7 +71,7 @@ function malformedToolArguments(failure) {
   if (!match || !COORDINATOR_TOOLS.has(match[1]) && !EXECUTOR_TOOLS.has(match[1])) return null
   try { JSON.parse(match[2]); return null }
   catch (error) {
-    const offset = Number(error.message.match(/position (\d+)/)?.[1] ?? 0)
+    const offset = Number(error.message.match(/position (\d+)/)?.[1] ?? (/unexpected end|unterminated/i.test(error.message) ? match[2].length : 0))
     return { tool: match[1], error: error.message, offset,
       excerpt: match[2].slice(Math.max(0, offset - 180), offset + 420), characters: match[2].length }
   }
@@ -290,16 +294,58 @@ function validatePlan(args, stored = false) {
   return { goal, ...normalizeRequirements(args.requirements, tasks) }
 }
 
-const normalizedPath = value => path.resolve(value).replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase()
-const writeScope = value => {
-  const normalized = normalizedPath(value), wildcard = normalized.search(/[*?]/)
-  return wildcard < 0 ? normalized : normalized.slice(0, normalized.lastIndexOf('/', wildcard))
+function absolutePath(value, cwd = process.cwd()) {
+  if (process.platform === 'win32') value = value.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\(?=[A-Za-z]:\\)/, '')
+  return path.resolve(cwd, value)
 }
-function overlaps(left, right) {
-  return left.writes.some(a => right.writes.some(b => {
-    a = writeScope(a); b = writeScope(b)
-    return !a || !b || a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)
-  }))
+function normalizedPath(value) {
+  const absolute = absolutePath(value)
+  const normalized = absolute.split(path.sep).join('/').replace(/\/+$/, '')
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+}
+function canonicalWrite(value) {
+  let current = absolutePath(value)
+  const suffix = []
+  while (true) {
+    try { return path.join(realpathSync.native(current), ...suffix) }
+    catch (error) {
+      if (!['ENOENT', 'ENOTDIR'].includes(error.code) || path.dirname(current) === current) throw error
+      suffix.unshift(path.basename(current)); current = path.dirname(current)
+    }
+  }
+}
+const globIndex = value => value.search(/[*?{[]/)
+function writeScope(value, cwd) {
+  const absolute = absolutePath(value, cwd), wildcard = globIndex(absolute)
+  const root = wildcard < 0 ? absolute : path.dirname(absolute.slice(0, wildcard) + '_')
+  return { root: normalizedPath(canonicalWrite(root)), glob: wildcard < 0 ? null : path.relative(root, absolute) }
+}
+const within = (root, target) => target === root || target.startsWith(root + '/')
+const overlapScopes = (a, b) => within(a.root, b.root) || within(b.root, a.root)
+
+function fileWriteTargets(name, args = {}) {
+  if (!FILE_WRITES.has(name) || name === 'str_replace_editor' && args?.command === 'view') return
+  const target = entry => entry?.file_path ?? entry?.path ?? entry?.notebook_path
+  const valid = value => typeof value === 'string' && value.trim().length > 0
+  if (name === 'apply_patch') {
+    const patch = typeof args === 'string' ? args : args?.patch ?? args?.input
+    if (typeof patch !== 'string') return []
+    const lines = patch.trimEnd().split(/\r?\n/)
+    if (lines[0] !== '*** Begin Patch' || lines.at(-1) !== '*** End Patch') return []
+    const targets = []
+    for (const line of lines.slice(1, -1)) {
+      if (!line.startsWith('*** ') || line === '*** End of File') continue
+      const match = line.match(/^\*\*\* (?:Add File|Delete File|Update File|Move to): (.+)$/)
+      if (!valid(match?.[1])) return []
+      targets.push(match[1])
+    }
+    return targets
+  }
+  const direct = target(args)
+  const edits = name === 'multi_edit' ? args?.edits ?? args?.files ?? args?.changes : null
+  const targets = Array.isArray(edits) ? edits.map(entry => target(entry) ?? direct) : []
+  if (direct !== undefined) targets.push(direct)
+  return targets.every(valid) ? targets : []
 }
 function planStatus(plan) {
   if (plan.cancelled) return 'cancelled'
@@ -348,6 +394,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
   const waitingParents = new Map()
   const verifyingTasks = new WeakSet()
   const acceptanceChecks = new WeakSet()
+  const preparingAcceptance = new WeakSet()
   const coordinatorCommands = new Map()
   const shellInvocations = new Map(), shellFinalizations = new Map()
   const coordinationFailures = new Set(), coordinationCalls = new Map(), coordinationRestrictions = new Map()
@@ -356,8 +403,10 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
   const cancelPrompts = new Map()
   const cancellingPlans = new Map(), stopCleanups = new WeakMap(), notificationTimers = new Map(), notifying = new WeakMap(), notificationOperations = new Set()
   const records = createTaskRecords(file), pendingRecords = new Map()
+  const pendingAnchors = new Map()
+  const saveRequests = []
   let activityTimer
-  let closed = false, dirty = false, writing, pumping = Promise.resolve(), storageError = null, recoveryFailed = false
+  let closed = false, writing, pumping = Promise.resolve(), storageError = null, recoveryFailed = false
   let archiveFailure = null
   const service = name => ctx.get(name)
   const sourceOf = id => decisions.get(id)?.messages ? decisions.get(id).source : getSource(id) ?? decisions.get(id)?.source ?? null
@@ -366,6 +415,14 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
   const inputStart = entry => Math.max(0, (entry?.messages ?? []).findIndex(message => message.messageId === entry.requestMessageStartId))
   const pendingMessages = id => (decisions.get(id)?.messages ?? []).slice(inputStart(decisions.get(id))).filter(unregistered)
   const historicalMessages = id => (decisions.get(id)?.messages ?? []).slice(0, inputStart(decisions.get(id))).filter(unregistered)
+  function savedChild(id) {
+    if (!id) return
+    for (const plan of plans.values()) {
+      const task = targetsOf(plan).find(item => item.childId === id)
+      if (task) return task
+    }
+  }
+  const childNeedsCleanup = task => task && !['released', 'drained', 'none'].includes(task.release?.status)
   function completedInput(entry, queues, seen) {
     const waiting = new Set(Object.values(queues).flat())
     let last = null
@@ -414,7 +471,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
   function receiveHuman(sessionId, message, target = 'next-turn') {
     if (!message?.id || message.source?.kind !== 'user') return
     const header = service('sessions')?.get(sessionId)?.header ?? service('agents')?.get(sessionId)?.session?.header ?? {}
-    if (header.origin === 'subagent' || header.parentSession || header.delegationDepth > 0) return
+    if (isSubagentHeader(header)) return
     const text = (typeof message.content === 'string' ? message.content : textOf(message.content)).trim()
     if (!text) return
     let entry = decisions.get(sessionId)
@@ -444,12 +501,12 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
   function usageFor(sessionId, expected) {
     if (expected) return expected.plan.usage ?? null
     const header = service('agents')?.get(sessionId)?.session?.header
-    if (header?.origin === 'subagent' || header?.parentSession || header?.delegationDepth > 0) return null
+    if (isSubagentHeader(header)) return null
     const entry = usageLedger.request(sessionId, sourceOf(sessionId))
     const plan = plans.get(sessionId)
     if (entry && plan?.source?.messageId === entry.requestId) {
       plan.usage = entry
-      if (!pendingRecords.has(plan.archive.id)) pendingRecords.set(plan.archive.id, { plan, events: [] })
+      markRecord(plan)
     }
     return entry
   }
@@ -462,6 +519,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     }
     if (binding?.messageId) {
       const context = decisions.get(sessionId)
+      if (!context) { coordinatorUsage.delete(sessionId); return }
       context.pendingUsage ??= []
       context.pendingUsage.push({ messageId: binding.messageId, kind, target: clone(target), ...(event ? { event: { id: event.id, seq: event.seq, data: { id: event.data?.id, usage: event.data?.usage } } } : {}) })
       return
@@ -589,6 +647,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       const sessions = service('sessions')
       if (typeof sessions?.flush === 'function') await sessions.flush(agent.session)
       delivery.messageSeq = event.seq; delivery.status = 'delivered'; delivery.deliveredAt = Date.now(); delete delivery.error
+      delivery.anchorSeq ??= event.seq
       remember(plan, 'plan.delivered', '已向聊天交付验收结果及文件入口', undefined, { receiptId: delivery.receiptId, messageId: delivery.messageId })
     } catch (error) {
       delivery.status = 'failed'; delivery.error = messageOf(error)
@@ -723,7 +782,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       ? { owner: expected.task, requestId: String(expected.task.attempts) } : null
     if (!COORDINATOR_TOOLS.has(tool) || service('agents')?.get(agent?.id) !== agent) return null
     const header = agent.session?.header
-    if (header?.origin === 'subagent' || header?.parentSession || header?.delegationDepth > 0) return null
+    if (isSubagentHeader(header)) return null
     let entry = decisions.get(agent.id)
     const messageId = coordinatorUsage.get(agent.id)?.messageId
     const message = entry?.messages?.find(item => item.messageId === messageId && !item.withdrawn) ?? pendingMessages(agent.id).at(-1)
@@ -739,8 +798,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
   }
   disposers.push(ctx.on('agent/request-error', async ({ agent, failure, signal }, next) => {
     await ready
-    if (signal?.aborted) return
-    if (closed || getConfig().enabled === false) return next()
+    if (closed || signal?.aborted || getConfig().enabled === false) return next()
     const problem = malformedToolArguments(failure), target = problem && argumentOwner(agent, problem.tool)
     if (!target || typeof agent.session?.append !== 'function') return next()
     const previous = target.owner.argumentRecovery
@@ -751,7 +809,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     target.owner.argumentRecovery = state
     try { await save() }
     catch (error) { target.owner.argumentRecovery = previous; throw error }
-    if (closed || signal?.aborted || state.status === 'exhausted') return
+    if (closed || signal?.aborted || state.status === 'exhausted') return next()
     // The native retry re-derives the session surface within the SAME step;
     // next-step inbox injection would arrive too late and add a spurious turn.
     agent.session.append('user/message', { id: randomUUID(), role: 'user', source: { kind: 'delegation-argument-recovery' },
@@ -809,8 +867,9 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       if (!current()) { releasePreparation(); if (!closed) await save(); return }
       preparing = false
       const waiter = waitingParents.get(plan.sessionId)
-      if (waiter) {
-        waiter.results.push(text); waiter.wake.resolve()
+      if (waiter && !waiter.signal?.aborted) {
+        waiter.results.push({ text, task, notice }); waiter.wake.resolve()
+        return
       } else {
         const message = { ...runtimeMessage(plan, text, 'delegation-result'), id: notice.messageId }
         const send = parent.status === 'running' ? parent.inject : parent.steer
@@ -828,6 +887,16 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
         scheduleResultNotification(plan, task)
       }
     } finally { if (notifying.get(task) === notice) notifying.delete(task) }
+  }
+  async function confirmWaitResults(results, consumed) {
+    let changed = false
+    for (const { task, notice } of results) {
+      if (!notice || task.resultNotification !== notice || notice.status !== 'pending') continue
+      if (consumed) { notice.status = 'delivered'; notice.deliveredAt = Date.now(); delete notice.error }
+      else notice.attempts = Math.max(0, notice.attempts - 1)
+      changed = true
+    }
+    if (changed) await save()
   }
   const pendingSupervision = plan => targetsOf(plan).filter(task => LIVE.includes(task.status) && !task.execution && task.supervision?.pending && !task.supervision.pending.deliveredAt)
   function deliverSupervision(plan, agent) {
@@ -944,7 +1013,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
   disposers.push(ctx.on('agent/turn-stopping', async ({ agent, signal }) => {
     await ready
     if (closed || getConfig().enabled === false || signal?.aborted) { truncatedOutputs.delete(agent.id); return }
-    if (committing.size) await Promise.all(committing.keys())
+    await sessionCommits(expectedRoutes.get(agent.id)?.plan.sessionId ?? agent.id)
     const expected = expectedRoutes.get(agent.id)
     if (expected && expected.task.protocolVersion >= 2) {
       const { plan, task, handle } = expected
@@ -965,8 +1034,6 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       return
     }
     const plan = plans.get(agent.id)
-    // tools/result is an unawaited observer; finish its storage commit before publishing.
-    if (plan && committing.size) await Promise.all(committing.keys())
     if (plan?.delivery) await publishDelivery(plan, agent, signal)
     if (!plan || !(plan.protocolVersion >= 2) || !isCurrentPlan(plan) || plan.wakeSuppressed || plan.cancelled && plan.completion) { truncatedOutputs.delete(agent.id); return }
     if (pendingMessages(agent.id).length && await recoverDecision(agent.id)) {
@@ -975,10 +1042,11 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     }
     if (!plan.completion && continueOutput(plan, agent)) { await save(); return }
     const results = await waitForResults(plan, agent, signal)
-    if (closed || signal?.aborted || plan.wakeSuppressed) return
+    if (closed || signal?.aborted || plan.wakeSuppressed) { await confirmWaitResults(results, false); return }
     if (results.length) {
-      agent.inject(runtimeMessage(plan, results.join('\n'), 'delegation-result'))
-      await save(); return
+      try { await agent.inject(runtimeMessage(plan, results.map(item => item.text).join('\n'), 'delegation-result')) }
+      catch (error) { await confirmWaitResults(results, false); throw error }
+      await confirmWaitResults(results, true); return
     }
     if (queuedInputs(plan).length) { await save(); return }
     if (deliverSupervision(plan, agent)) { await save(); return }
@@ -1030,6 +1098,10 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     const pending = [...committing].filter(([, transaction]) => transaction.acceptanceSessionId === sessionId)
     if (pending.length) return Promise.allSettled(pending.map(([operation]) => operation))
   }
+  function sessionCommits(sessionId) {
+    const pending = [...committing].filter(([, transaction]) => (transaction.acceptanceSessionId ?? transaction.handle?.planSessionId) === sessionId)
+    if (pending.length) return Promise.allSettled(pending.map(([operation]) => operation))
+  }
   const snapshotPlan = (plan, persist = false) => {
     const budget = activationBudget(plan, getConfig().maxActivations)
     const copy = clone(plan)
@@ -1051,7 +1123,8 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     if (['accepted', 'cancelled'].includes(planStatus(plan))) copy.dispatchWait = null
     return { ...copy, status: planStatus(plan), ...(!persist ? { coverage: requirementCoverage(plan), nextAction: nextAction(plan) } : {}) }
   }
-  const snapshot = () => [...plans.values()].map(plan => snapshotPlan(plan))
+  const snapshot = (sessionId = null) => sessionId === null ? [...plans.values()].map(plan => snapshotPlan(plan))
+    : plans.has(sessionId) ? [snapshotPlan(plans.get(sessionId))] : []
   const completionStage = plan => JSON.stringify(targetsOf(plan).map(task =>
     [task.id, task.role, task.attempts, task.status, task.checks?.map(check => Boolean(check.result?.passed))]))
   const coordinationStage = (plan, taskId) => JSON.stringify(targetsOf(plan).filter(task => !taskId || task.id === taskId).map(task =>
@@ -1076,15 +1149,25 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     return isCurrentPlan(plan) && (!pendingMessages(plan.sessionId).length || event.type === 'turn/end' && event.data?.reason?.kind === 'aborted')
   }
   function coordinatorWriteBlock(exec) {
-    const plan = pendingPlan(exec.agent.id)
+    const plan = plans.get(exec.agent.id)
     if (!plan) return
-    const target = exec.arguments?.file_path ?? exec.arguments?.path ?? exec.arguments?.notebook_path
-    const protectedTasks = plan.tasks.filter(task => !['accepted', 'cancelled'].includes(task.status) && task.writes.length)
-    if (isCurrentPlan(plan) && protectedTasks.length && ['pwsh', 'bash'].includes(exec.name)) return '[DSH Agentrix] 本次普通 Shell 命令未执行。' + MANAGED_READ_GUIDANCE
-    if (typeof target !== 'string' || !target.trim()) return
-    const writes = [path.resolve(exec.agent.session?.header?.cwd ?? plan.cwd ?? process.cwd(), target)]
-    const conflict = protectedTasks.find(task => overlaps({ writes }, task))
-    if (conflict) return `[DSH Agentrix] ${isCurrentPlan(plan) ? '当前需求' : '另一项需求'}的任务 ${conflict.id} 尚未验收，当前写入与原需求产物重叠：${target}。请同步给原执行者，或等待原任务验收后修改。`
+    const protectedTasks = plan.tasks.filter(task => task.writes.length && task.status !== 'accepted' &&
+      (task.status !== 'cancelled' || task.recovered || task.checks.some(checkActive)))
+    if (!protectedTasks.length) return
+    if (isShell(exec.name)) return '[DSH Agentrix] 本次普通 Shell 命令未执行。' +
+      (isCurrentPlan(plan) && !plan.cancelled ? MANAGED_READ_GUIDANCE : '原计划的产物仍受保护。可使用 read/grep/glob 查询，待原任务验收或清理完成后再执行 Shell。')
+    const targets = fileWriteTargets(exec.name, exec.arguments)
+    if (!targets) return
+    if (!targets.length) return '[DSH Agentrix] 无法确认文件工具的全部写入路径，未执行。'
+    const cwd = exec.agent.session?.header?.cwd ?? plan.cwd
+    try {
+      const writes = targets.map(target => ({ root: normalizedPath(canonicalWrite(absolutePath(target, cwd))) }))
+      const conflict = protectedTasks.find(task => task.writes.some(value => {
+        const scope = writeScope(value, plan.cwd ?? cwd)
+        return writes.some(target => overlapScopes(scope, target))
+      }))
+      if (conflict) return `[DSH Agentrix] ${isCurrentPlan(plan) ? '当前需求' : '另一项需求'}的任务 ${conflict.id} 尚未验收，当前写入与原需求产物重叠。请同步给原执行者，或等待原任务验收后修改。`
+    } catch { return '[DSH Agentrix] 无法确认文件工具的实际写入路径，未执行。' }
   }
   function coordinationContext(sessionId) {
     if (closed || getConfig().enabled === false) return null
@@ -1134,16 +1217,17 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
   function strictCoordinator(agent) {
     if (getConfig().enabled === false || getConfig().mode !== 'strict' || !agent || expectedRoutes.has(agent.id)) return false
     const header = agent.session?.header ?? service('sessions')?.get(agent.id)?.header ?? {}
-    return !(header.origin === 'subagent' || header.parentSession || header.delegationDepth > 0)
+    return !isSubagentHeader(header)
   }
   const strictBusinessTool = name => !COORDINATOR_TOOLS.has(name) || name === 'delegation_execute'
   function unavailableTool(agent, name) {
     if (getConfig().enabled === false) return false
     const expected = expectedRoutes.get(agent.id)
+    if (expected?.handle.controller.signal.aborted || !expected && childNeedsCleanup(savedChild(agent.id))) return true
     if (expected && name === 'delegation_checkpoint' && expected.task.supervision?.checkpointRecovery?.suspended) return true
     if (expected) return expected.task.role === 'reviewer' ? !REVIEW_TOOLS.has(name) : COORDINATOR_TOOLS.has(name) || conflictingTool(name, expected.task) || name === 'list_subagent_models'
     const header = agent.session?.header ?? service('sessions')?.get(agent.id)?.header ?? {}
-    if (header.origin === 'subagent' || header.parentSession || header.delegationDepth > 0) return false
+    if (isSubagentHeader(header)) return false
     if (strictCoordinator(agent) && strictBusinessTool(name)) return true
     const entry = decisions.get(agent.id)
     if (getConfig().mode !== 'auto' && !decisionCurrent(agent.id) && entry?.recoveryUsed >= 1 && entry.recoveryKey === decisionRecoveryKey(agent.id) &&
@@ -1158,6 +1242,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     return EXECUTOR_TOOLS.has(name) || Boolean(coordinationContext(agent.id) && conflictingTool(name))
   }
   function refreshCoordinationTools(agent) {
+    if (closed) return
     for (const target of agent ? [agent] : service('agents')?.list?.() ?? []) {
       const role = getConfig().enabled === false ? null : expectedRoutes.get(target.id)?.task.role === 'reviewer' ? 'reviewer'
         : expectedRoutes.has(target.id) ? 'worker' : null
@@ -1188,6 +1273,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
   }
   disposers.push(ctx.on('agent/created', async ({ agent }) => {
     await ready
+    if (closed) return
     const own = plans.get(agent.id)
     if (own) await reconcileCommands(own, agent.session)
     await ready; restoreInputBoundary(agent.id, agent.session); refreshCoordinationTools(agent)
@@ -1197,11 +1283,12 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
   disposers.push(ctx.on('agent/disposed', ({ agent }) => {
     coordinationRestrictions.get(agent.id)?.dispose(); coordinationRestrictions.delete(agent.id)
     reportSchemas.get(agent.id)?.dispose(); reportSchemas.delete(agent.id)
+    coordinatorUsage.delete(agent.id); noteRequests.delete(agent.id); inboxes.delete(agent.id); truncatedOutputs.delete(agent.id)
   }, { global: true }))
   function guardCoordination(exec) {
     if (strictCoordinator(exec.agent) && strictBusinessTool(exec.name) && !allowsVerification(exec)) return '[DSH Agentrix] 严格模式下工具任务一律先委派，主控只负责沟通、管理和验收。新委派请用 delegation_plan({decisionReason,start:true,...}) 先建立任务卡并派发；已有计划沿用原执行者，按 nextAction 继续。补充用 delegation_control，目录/Git 检查用 delegation_inspect，正式验证用 delegation_verify。不能通过 direct 或 delegation_execute 自行执行；委派不可用时须告知用户处理配置。'
     if (getConfig().enabled !== false && exec.name === 'list_subagent_models' && exec.agent &&
-      !exec.agent.session?.header?.parentSession && exec.agent.session?.header?.origin !== 'subagent') return '[DSH Agentrix] 托管任务的模型查询使用 delegation_models，与实际派发共用检查。原生 list_subagent_models 只描述原生派单授权，不能据此判断托管配置模型失效。'
+      !isSubagentHeader(exec.agent.session?.header ?? service('sessions')?.get(exec.agent.id)?.header)) return '[DSH Agentrix] 托管任务的模型查询使用 delegation_models，与实际派发共用检查。原生 list_subagent_models 只描述原生派单授权，不能据此判断托管配置模型失效。'
     const context = coordinationContext(exec.agent?.id)
     if (!context || !conflictingTool(exec.name, context.task)) return
     const message = (exec.name === 'send_message'
@@ -1233,40 +1320,94 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     plan.updatedAt = event.at
     const { id, at, taskId } = event
     plan.recentEvents = [...(plan.recentEvents || []), { id, type, at, message: event.message, ...(taskId ? { taskId } : {}) }].slice(-8)
-    if (!pendingRecords.has(plan.archive.id)) pendingRecords.set(plan.archive.id, { plan, events: [] })
-    pendingRecords.get(plan.archive.id).events.push(event)
+    markRecord(plan, event)
     if (!type.startsWith('plan.coordination_')) resolveCoordinationIssue(plan)
     refreshCoordinationTools()
     onChange(plan.sessionId)
   }
+  function markRecord(plan, event) {
+    const id = plan.archive.id
+    let entry = pendingRecords.get(id)
+    if (!entry) { entry = { plan, events: [], revision: 0 }; pendingRecords.set(id, entry) }
+    entry.revision++
+    if (event) entry.events.push(event)
+  }
+  function captureRecordEvents(plan, mutate) {
+    const recent = plan.recentEvents, updatedAt = plan.updatedAt, issue = plan.coordinationIssue
+    const resolvedAt = issue?.resolvedAt
+    const offset = pendingRecords.get(plan.archive?.id)?.events.length ?? 0
+    mutate()
+    const entry = pendingRecords.get(plan.archive?.id)
+    const events = new Set(entry?.events.slice(offset).map(event => event.id))
+    const latest = plan.recentEvents, resolution = issue?.resolvedAt
+    return () => {
+      if (entry) entry.events = entry.events.filter(event => !events.has(event.id))
+      if (plan.recentEvents === latest) { plan.recentEvents = recent; plan.updatedAt = updatedAt }
+      else if (plan.recentEvents) plan.recentEvents = plan.recentEvents.filter(event => !events.has(event.id))
+      if (issue && plan.coordinationIssue === issue && issue.resolvedAt === resolution) {
+        if (resolvedAt === undefined) delete issue.resolvedAt
+        else issue.resolvedAt = resolvedAt
+      }
+      if (plan.archive) markRecord(plan)
+    }
+  }
   const save = () => {
     if (recoveryFailed) return Promise.reject(new Error(`任务文件恢复失败，保留原文件：${storageError}`))
-    dirty = true
-    if (!writing) writing = (async () => {
+    const request = Promise.withResolvers()
+    saveRequests.push(request)
+    if (!writing) writing = Promise.resolve().then(async () => {
       try {
-        while (dirty) {
-          dirty = false
-          const batch = [...pendingRecords.entries()].map(([id, entry]) =>
-            ({ id, entry, plan: snapshotPlan(entry.plan, true), events: entry.events.slice() }))
-          await runtimeStore.write({ version: 1, plans: [...plans.values()].map(plan => snapshotPlan(plan, true)), requestUsage: usageLedger.snapshot(), decisions: [...decisions.values()] })
+        while (saveRequests.length) {
+          const requests = saveRequests.splice(0)
+          let batch, anchors
+          try {
+            batch = [...pendingRecords.entries()].map(([id, entry]) =>
+              ({ id, entry, revision: entry.revision, plan: snapshotPlan(entry.plan, true), events: entry.events.slice() }))
+            anchors = [...pendingAnchors]
+            const pendingArchive = batch.flatMap(({ id, entry, plan, events }) => {
+              const historical = plans.get(plan.sessionId) !== entry.plan
+              return events.length || historical ? [{ sessionId: plan.sessionId, id, events, ...(historical ? { plan } : {}) }] : []
+            })
+            await runtimeStore.write({ version: 1, plans: [...plans.values()].map(plan => snapshotPlan(plan, true)), requestUsage: usageLedger.snapshot(), decisions: [...decisions.values()],
+              ...(pendingArchive.length ? { pendingArchive } : {}),
+              ...(anchors.length ? { pendingDeliveryAnchors: anchors.map(([, anchor]) => anchor) } : {}) })
+            storageError = null
+          } catch (error) {
+            storageError = messageOf(error)
+            for (const request of requests) request.reject(error)
+            // Give the failed operation a chance to roll back before taking another snapshot.
+            await Promise.resolve()
+            continue
+          }
           for (const item of batch) {
             try {
-              await records.write(item.plan, item.events)
+              await records.write(item.plan, item.events, item.entry.replay)
+              const written = new Set(item.events.map(event => event.id))
+              item.entry.events = item.entry.events.filter(event => !written.has(event.id))
+              if (item.entry.revision === item.revision && pendingRecords.get(item.id) === item.entry) pendingRecords.delete(item.id)
               if (archiveFailure?.id === item.id) archiveFailure = null
             }
             catch (error) {
+              item.entry.replay = true
               archiveFailure = { id: item.id, sessionId: item.plan.sessionId, message: '辅助档案写入失败：' + messageOf(error) +
                 '。当前任务状态和验收证据已保存，执行可继续；完整历史档案可能不全。' }
             }
-            item.entry.events.splice(0, item.events.length)
-            if (!item.entry.events.length) pendingRecords.delete(item.id)
           }
+          for (const [key, anchor] of anchors) {
+            try {
+              await records.reanchor(anchor.sessionId, anchor.archiveId, anchor.receiptId, anchor.seq)
+              if (pendingAnchors.get(key) === anchor) pendingAnchors.delete(key)
+              if (archiveFailure?.id === anchor.archiveId) archiveFailure = null
+            } catch (error) {
+              archiveFailure = { id: anchor.archiveId, sessionId: anchor.sessionId, message: '交付索引写入失败：' + messageOf(error) }
+            }
+          }
+          for (const request of requests) request.resolve()
         }
-        storageError = null
-      } catch (error) { storageError = messageOf(error); throw error }
+      }
       finally { writing = undefined }
-    })()
-    return writing
+    })
+    return request.promise
   }
   const backgroundSave = () => {
     if (activityTimer || closed) return
@@ -1299,7 +1440,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
         if (!plan.archive) remember(plan, 'plan.imported', '从已有任务快照首次建档；更早的执行过程未记录')
         else {
           records.attach(plan)
-          pendingRecords.set(plan.archive.id, { plan, events: [] })
+          markRecord(plan)
         }
         for (const task of targetsOf(plan)) if (LIVE.includes(task.status)) {
           task.interruption = { source: 'reload', at: Date.now(), previousStatus: task.status }
@@ -1320,11 +1461,24 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
         }
       }
       for (const plan of stored.plans) plans.set(plan.sessionId, plan)
+      for (const entry of stored.pendingArchive ?? []) {
+        const plan = plans.get(entry.sessionId)
+        const target = plan?.archive.id === entry.id ? plan : entry.plan
+        if (!target || target.sessionId !== entry.sessionId || target.archive?.id !== entry.id || !Array.isArray(entry.events)) continue
+        records.attach(target)
+        const pending = pendingRecords.get(entry.id)
+        const events = new Map([...entry.events, ...(pending?.events ?? [])].map(event => [event.id, event]))
+        pendingRecords.set(entry.id, { plan: target, events: [...events.values()], revision: pending?.revision ?? 0, replay: true })
+      }
+      for (const anchor of stored.pendingDeliveryAnchors ?? []) {
+        if (typeof anchor?.sessionId === 'string' && typeof anchor.archiveId === 'string' && typeof anchor.receiptId === 'string' &&
+          Number.isSafeInteger(anchor.seq) && anchor.seq >= 0) pendingAnchors.set(anchor.receiptId, anchor)
+      }
       for (const entry of decisions.values()) restoreInputBoundary(entry.sessionId,
         service('sessions')?.get(entry.sessionId) ?? service('agents')?.get(entry.sessionId)?.session)
       for (const plan of stored.plans) await reconcileCommands(plan,
         service('sessions')?.get(plan.sessionId) ?? service('agents')?.get(plan.sessionId)?.session)
-      if (plans.size) await save()
+      if (plans.size || pendingRecords.size || pendingAnchors.size) await save()
       for (const plan of plans.values()) for (const task of targetsOf(plan)) if (task.resultNotification && task.resultNotification.status !== 'delivered') scheduleResultNotification(plan, task)
     } catch (error) {
       if (error.code !== 'ENOENT') { recoveryFailed = true; storageError = messageOf(error); console.warn('[dsh-delegation-first] 任务恢复失败：%s', storageError) }
@@ -1336,7 +1490,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     const parent = exec.agent
     if (!parent || service('agents')?.get(parent.id) !== parent) throw new Error('需要当前主控 Agent 调用')
     const header = parent.session?.header ?? service('sessions')?.get(parent.id)?.header ?? {}
-    if (header.origin === 'subagent' || header.parentSession || Number(header.delegationDepth) > 0) throw new Error('子 Agent 只能执行任务，不能创建或验收计划')
+    if (isSubagentHeader(header)) throw new Error('子 Agent 只能执行任务，不能创建或验收计划')
     return parent
   }
   function ownPlan(exec) {
@@ -1431,8 +1585,9 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       next.messages = entry.messages.map(item => item.messageId === message.messageId ? { ...item, resolution } : item)
     }
     decisions.set(parent.id, next); decisionWrites.add(parent.id)
-    const previousPlanDecision = plan?.decision, previousResolution = plan?.messageResolution, previousInputs = clone(plan?.inputs ?? null), previousUsage = usageLedger.snapshot()
-    if (plan?.source?.messageId === source.messageId) {
+    const previousPlanDecision = plan?.decision, previousResolution = plan?.messageResolution, previousInputs = clone(plan?.inputs ?? null)
+    const previousUsage = usageLedger.snapshot(parent.id), previousPlanUsage = plan?.usage
+    const discard = plan?.source?.messageId === source.messageId ? captureRecordEvents(plan, () => {
       if (changes && decision.mode === 'delegate' && plan.decision?.mode !== 'delegate') plan.decision = clone(decision)
       plan.messageResolution = clone(resolution)
       if (message && relation === 'update' && message.messageId !== plan.source.messageId) {
@@ -1440,7 +1595,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
         if (!plan.inputs.some(input => input.id === message.messageId)) plan.inputs.push({ id: message.messageId, text: message.text, at: message.at, status: 'received', target: message.target })
       }
       remember(plan, 'decision.recorded', '主控确认消息关联：' + relation + (reason ? '；' + reason : ''))
-    }
+    }) : null
     if (message) {
       const usage = usageLedger.request(parent.id, source)
       for (const item of next.pendingUsage ?? []) if (item.messageId === message.messageId) {
@@ -1452,9 +1607,22 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     }
     try { await save() }
     catch (error) {
-      if (previous) decisions.set(parent.id, previous); else decisions.delete(parent.id)
-      usageLedger.restore(previousUsage, true)
-      if (plan) { plan.decision = previousPlanDecision; plan.messageResolution = previousResolution; if (previousInputs) plan.inputs = previousInputs; else delete plan.inputs; plan.usage = usageLedger.request(parent.id) }
+      if (previous) {
+        const known = new Set((previous.messages ?? []).map(item => item.messageId))
+        const arrived = (next.messages ?? []).filter(item => !known.has(item.messageId))
+        if (arrived.length) previous.messages = [...(previous.messages ?? []), ...arrived]
+        decisions.set(parent.id, previous)
+      } else if (next.messages?.length) {
+        decisions.set(parent.id, { ...entry, messages: next.messages })
+      } else decisions.delete(parent.id)
+      usageLedger.forget(parent.id); usageLedger.restore(previousUsage)
+      if (discard) {
+        plan.decision = previousPlanDecision; plan.messageResolution = previousResolution
+        if (previousInputs) plan.inputs = previousInputs; else delete plan.inputs
+        const restored = usageLedger.request(parent.id)
+        plan.usage = previousPlanUsage && restored?.requestId === previousPlanUsage.requestId ? restored : previousPlanUsage
+        discard()
+      }
       throw error
     } finally { decisionWrites.delete(parent.id) }
     if (message && coordinatorUsage.get(parent.id)?.messageId === message.messageId) coordinatorUsage.set(parent.id, { entry: usageFor(parent.id) })
@@ -1709,17 +1877,17 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     let policy
     try {
       if (!modelPolicies.has(session)) {
-        const event = session.snapshotEvents().find(event => event.type === 'subagent/model-selection-policy')
+        const event = session.snapshotEvents().findLast(event => event.type === 'subagent/model-selection-policy')
         modelPolicies.set(session, event ? clone(event.data?.allowedModels ?? false) : null)
       }
       policy = modelPolicies.get(session)
     } catch (error) { return { status: 'unknown', source: 'unavailable', message: '读取会话模型授权失败：' + messageOf(error) } }
     if (policy === null) return { status: 'allowed', source: 'agentrix-config', message: '托管任务使用用户保存的 Agentrix 模型配置；本会话没有原生模型白名单，原生模型查询的父模型范围不用于托管派发' }
-    if (!Array.isArray(policy) || !policy.length || policy.some(route => !route?.provider || !route?.model)) return { status: 'unknown', source: 'session-policy', message: '当前会话模型授权记录无效，未启动子任务' }
+    if (!Array.isArray(policy) || policy.some(route => !route?.provider || !route?.model)) return { status: 'unknown', source: 'session-policy', message: '当前会话模型授权记录无效，未启动子任务' }
     const allowed = policy.some(route => route.provider === selected.provider && route.model === selected.model)
     return { status: allowed ? 'allowed' : 'blocked', source: 'session-policy', message: allowed ? '配置模型符合当前会话已记录的授权' : '配置模型不在当前会话已记录的授权范围内；这不表示模型服务不可用' }
   }
-  async function resolveManagedRoute(parent, selected, role, signal) {
+  function requireModelAuthorization(parent, selected, role) {
     const authorization = modelAuthorization(parent, selected)
     if (authorization.status !== 'allowed') {
       const issue = { code: authorization.status === 'blocked' ? 'MODEL_ROUTE_UNAUTHORIZED' : 'MODEL_AUTHORIZATION_UNAVAILABLE', retryable: false,
@@ -1727,7 +1895,12 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
         action: '请核对 DSH 当前会话授权；保存模型配置不代表旧会话授权已刷新。通过宿主支持的授权入口处理后继续原计划，不切换入口绕过授权。' }
       throw Object.assign(new Error(issue.message + '。' + issue.action), { issue, authorization })
     }
-    return { resolved: await validateModelRoute(service('llm'), selected, role, signal), authorization }
+    return authorization
+  }
+  async function resolveManagedRoute(parent, selected, role, signal) {
+    requireModelAuthorization(parent, selected, role)
+    const resolved = await validateModelRoute(service('llm'), selected, role, signal)
+    return { resolved, authorization: requireModelAuthorization(parent, selected, role) }
   }
   function recordModelSelection(task, selected, source, resolved = null, authorization = null) {
     task.modelRoute = { role: modelRole(task), source, requested: clone(selected), resolved: resolved ? clone(resolved) : null, actual: null, authorization }
@@ -1735,7 +1908,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
   }
   function modelRoutingState(sessionId) {
     const parent = service('agents')?.get(sessionId)
-    if (!parent || parent.session?.header?.origin === 'subagent') return null
+    if (!parent || isSubagentHeader(parent.session?.header)) return null
     try {
       const { selected } = modelSelection({ role: 'worker' }, parent)
       return { requested: selected, authorization: modelAuthorization(parent, selected), validation: 'not-checked', checkTool: 'delegation_models' }
@@ -1895,6 +2068,8 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       startSupervision(task, task.startedAt, timeoutMinutes * 60_000)
       expectedRoutes.set(task.childId, { plan, task, handle, config: clone(resolved) })
       await save()
+      handle.controller.signal.throwIfAborted()
+      requireModelAuthorization(parent, selected, modelRole(task))
       const request = { parent, ...(plan.cwd ? { cwd: plan.cwd } : {}),
         prompt: [{ type: 'text', text: reviewer ? auditPrompt(plan, owner) : workerPrompt(plan, task) }], agentOptions: clone(resolved),
         maxDepth: subagents.resolveMaxDepth?.() ?? 1 }
@@ -1972,9 +2147,19 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
             waitChanged = true
             break
           }
-          const active = [...plans.values()].flatMap(plan => plan.tasks).filter(item => [...LIVE, 'review'].includes(item.status))
-          if (active.some(item => overlaps(task, item))) {
-            const blocker = active.find(item => overlaps(task, item))
+          const active = [...plans.values()].flatMap(other => other.tasks.filter(item => [...LIVE, 'review'].includes(item.status))
+            .map(item => ({ item, cwd: other.cwd })))
+          let blocker
+          try {
+            const scopes = task.writes.map(value => writeScope(value, plan.cwd))
+            blocker = active.find(({ item, cwd }) => scopes.some(scope => item.writes.some(value => overlapScopes(scope, writeScope(value, cwd)))))?.item
+          } catch (error) {
+            task.status = 'blocked'; task.error = '无法确认任务写入路径：' + messageOf(error)
+            remember(plan, 'task.blocked', task.error, task)
+            waitChanged = true
+            continue
+          }
+          if (blocker) {
             setWait(plan, 'write-conflict', `正在等待写入冲突任务结束：${blocker.title}`, { taskId: blocker.id })
             continue
           }
@@ -2034,7 +2219,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     }
     if (event?.type === 'subagent/model-selection-policy') {
       const target = service('agents')?.get(session?.id)?.session
-      if (target && modelPolicies.get(target) === null) modelPolicies.set(target, clone(event.data?.allowedModels ?? false))
+      if (target) modelPolicies.set(target, clone(event.data?.allowedModels ?? false))
     }
     if (coordinationContext(session?.id) && plans.has(session.id)) {
       if (event?.type === 'tool/call') {
@@ -2051,10 +2236,23 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       }
     }
     const parentPlan = plans.get(session?.id)
-    if (event?.type === 'turn/end' && Number.isSafeInteger(parentPlan?.delivery?.turn) && parentPlan.delivery.turn === event.data?.turn && !closed) {
-      parentPlan.delivery.anchorSeq = deliveryAnchor(session, event.data.turn) ?? event.seq
-      if (!pendingRecords.has(parentPlan.archive.id)) pendingRecords.set(parentPlan.archive.id, { plan: parentPlan, events: [] })
-      backgroundSave()
+    if (event?.type === 'turn/end' && parentPlan && !closed && Number.isSafeInteger(event.data?.turn)) {
+      const journal = session.snapshotEvents ? session : session.session ?? service('agents')?.get(session.id)?.session
+      const seq = journal ? deliveryAnchor(journal, event.data.turn) ?? event.seq : event.seq
+      let changed = false
+      if (Number.isSafeInteger(seq)) {
+        const active = [parentPlan?.delivery, ...(parentPlan?.deliveryHistory ?? [])].filter(item => item?.turn === event.data.turn)
+        for (const item of active) if (item.anchorSeq !== seq) { item.anchorSeq = seq; changed = true }
+        if (changed) markRecord(parentPlan)
+        for (const item of journal?.snapshotEvents?.() ?? []) {
+          const source = item.data?.source
+          if (item.type !== 'deliverables/presented' || item.data.turn !== event.data.turn || source?.kind !== 'delegation-delivery' ||
+            !source.archiveId || !source.receiptId || active.some(delivery => delivery.receiptId === source.receiptId)) continue
+          pendingAnchors.set(source.receiptId, { sessionId: session.id, archiveId: source.archiveId, receiptId: source.receiptId, seq })
+          changed = true
+        }
+      }
+      if (changed) void save().catch(() => {})
     }
     if (event?.type === 'assistant/message') {
       const expected = expectedRoutes.get(session?.id)
@@ -2129,6 +2327,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
   disposers.push(ctx.on('llm/stream', (request, next) => {
     const expected = expectedRoutes.get(request.sessionId)
     if (!expected) {
+      if (childNeedsCleanup(savedChild(request.sessionId))) throw new Error(CHILD_CLEANUP_BLOCK)
       const parentPlan = plans.get(request.sessionId)
       if (!closed && getConfig().enabled !== false && service('agents')?.get(request.sessionId)) {
         observeCoordinatorUsage(request.sessionId, 'request', usageTarget(request.sessionId, null, request))
@@ -2297,7 +2496,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       at: Date.now(), attempt: task.attempts, summary: brief(output, 2000), truncated: output.length > 2000, outputCharacters: output.length,
       ...(status ? { status, exitCode } : {}), ...(jobId ? { jobId } : {}) }
     evidence.artifacts = artifacts ?? await snapshotArtifacts(task.outputs, plan.cwd)
-    if (evidence.truncated) {
+    if (evidence.truncated && status !== 'cancelled') {
       try { evidence.outputPath = await records.writeVerification(plan, task, callId, output) }
       catch (error) { throw new Error('完整验证输出保存失败，本次验证未登记；处理存储问题后重新验证：' + messageOf(error)) }
       evidence.readOutput = `摘要已截断。用 delegation_status({taskId:"${task.id}",detail:"full",checkIndex:${task.checks.indexOf(check)},offset:0,limit:4000}) 分段读取完整结果；offset 从 0 开始，按返回的 nextOffset 继续。读取成功不等于内容符合要求。`
@@ -2321,12 +2520,20 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     const operation = (async () => {
       let status = outcome.status
       const exitCode = outcome.exitCode
+      const cancelled = () => plan.cancelled || task?.status === 'cancelled'
+      if (plan.cancelled && outcome.unconfirmed) {
+        command.status = 'stopping'
+        command.stopError = '宿主未确认后台进程退出' + (outcome.detail ? '：' + outcome.detail : '')
+        updateCancellationCleanup(plan)
+        await save()
+        return pendingCommand(command)
+      }
       let text = output ?? jobOutput(plan, command, outcome)
       let result
       if (check) {
         let artifacts
         try {
-          artifacts = await snapshotArtifacts(task.outputs, plan.cwd)
+          if (!cancelled() && status !== 'cancelled') artifacts = await snapshotArtifacts(task.outputs, plan.cwd)
           if (command.restored && status === 'passed' &&
             (artifacts.status !== 'tracked' || artifacts.digest !== command.artifactDigest)) {
             status = 'interrupted'
@@ -2337,15 +2544,12 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
           text += '\n' + messageOf(error)
           artifacts = { status: 'unavailable', scope: 'declared-outputs', reason: messageOf(error) }
         }
+        if (cancelled() || status === 'cancelled') {
+          status = 'cancelled'
+          artifacts = { status: 'unavailable', scope: 'declared-outputs', reason: '验证已取消' }
+        }
         result = await saveVerification(plan, task, check, command.callId, text, status === 'passed',
           { status, exitCode, jobId: command.jobId, artifacts })
-      }
-      if (plan.cancelled && outcome.unconfirmed) {
-        command.status = 'stopping'
-        command.stopError = '宿主未确认后台进程退出' + (outcome.detail ? '：' + outcome.detail : '')
-        updateCancellationCleanup(plan)
-        await save()
-        return pendingCommand(command)
       }
       if (check) {
         if (plan.cancelled || task.status === 'cancelled') { status = 'cancelled'; result.status = status; result.passed = false }
@@ -2365,7 +2569,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
         const message = (task ? '任务 ' + task.id + ' 的检查' : '主控命令') + commandLabels[status] +
           (result.ref ? '，证据：' + result.ref : '') + '。' + nextAction(plan).message
         const parent = service('agents')?.get(plan.sessionId)
-        if (waiter) waiter.results.push(message)
+        if (waiter && !waiter.signal?.aborted) waiter.results.push({ text: message })
         else if (parent && isCurrentPlan(plan)) {
           const send = parent.status === 'running' ? parent.inject : parent.steer
           try { send?.call(parent, runtimeMessage(plan, message, 'delegation-command-result')) }
@@ -2549,6 +2753,9 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     args = { ...args, findings: reviewFindings(task, args.findings), issues: reviewFindings(task, args.issues),
       resolutions: Array.isArray(args.resolutions) ? args.resolutions.map(item => ({ ...item, evidence: reviewEvidence(task, item.evidence) })) : args.resolutions }
     if (task.pendingAcceptance || acceptanceChecks.has(task)) throw new Error('当前验收正在通过工具管线确认，不能重复提交')
+    if (args.verdict === 'accept' && (preparingAcceptance.has(plan) || plan.tasks.some(item => item.pendingAcceptance))) {
+      throw new Error('本计划有一项验收正在确认，请等待它的结果后再验收下一项')
+    }
     if (verifyingTasks.has(task) || task.checks.some(checkActive)) throw new Error('请等待正在执行的验证完成')
     if (args.verdict === 'rework') {
       const inputs = selectInputs(plan, args.inputIds), criteria = additionalCriteria(task, args, inputs)
@@ -2614,25 +2821,25 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
         issue.status = 'addressed'; issue.resolutionEvidence = clone(resolution.evidence); issue.reviewedAttempt = task.attempts
       } }
       acceptanceChecks.add(task)
+      preparingAcceptance.add(plan)
       const cwd = plan.cwd ?? parent.session?.header?.cwd
       try {
         await assertArtifactsCurrent(task, cwd)
         await checkAcceptedArtifacts(plan, cwd, task)
       }
-      finally { acceptanceChecks.delete(task) }
+      finally { acceptanceChecks.delete(task); preparingAcceptance.delete(plan) }
       if (plan.cancelled || task.status !== 'review') throw new Error('验收期间任务状态发生变化，本次不能确认完成')
       const acceptedReview = { findings: clone(args.findings), ...(args.concernsResolution ? { concernsResolution: args.concernsResolution } : {}), at: Date.now() }
       if (plan.protocolVersion >= 2) {
         const effectiveDelivery = presentation ?? plan.deliveryOptions ?? {}
         const handoff = effectiveDelivery.handoff ?? (effectiveDelivery.inlineFiles?.length ? 'deliver' : 'continue')
-        const proposed = { ...plan, tasks: plan.tasks.map(item => item.pendingAcceptance || item.id === task.id ? { ...item, status: 'accepted', review: item.pendingAcceptance ?? acceptedReview } : item) }
+        const proposed = { ...plan, tasks: plan.tasks.map(item => item === task ? { ...item, status: 'accepted', review: acceptedReview } : item) }
         const completion = buildCompletion(proposed)
         const defer = async (reason = '验收期间收到用户补充，原结果尚未验收') => {
           delete task.pendingAcceptance
           remember(plan, 'task.acceptance_deferred', reason, task)
           await save()
         }
-        invalidateCompletion(plan)
         task.pendingAcceptance = acceptedReview
         let continuation, wantsConclude
         try {
@@ -2663,27 +2870,42 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
             }
             if (task.status !== 'review' || task.pendingAcceptance !== acceptedReview || plan.cancelled) return
             if (unresolvedInputs(plan).length) return defer()
-            closeIssues(); task.review = acceptedReview; task.status = 'accepted'; delete task.pendingAcceptance
-            if (presentation) plan.deliveryOptions = presentation
-            remember(plan, 'task.accepted', '主 Agent 已逐条验收通过', task, { findings: task.review.findings })
-            if (planStatus(plan) === 'accepted') {
-              remember(plan, 'plan.completed', '所有子任务已验收，计划完成')
-              if (completion && !plan.completion) {
-                plan.completion = completion
-                remember(plan, 'plan.receipt', completionText(completion), undefined, { completion })
-              } else finishPlan(plan)
-            }
-            if (plan.completion?.outcome === 'completed' && plan.delivery?.receiptId !== plan.completion.id) {
-              plan.delivery = await buildDelivery(plan, plan.completion)
-              plan.delivery.callId = exec.callId
+            let delivery
+            if (completion?.outcome === 'completed') {
+              delivery = await buildDelivery(proposed, completion, effectiveDelivery)
+              if (task.status !== 'review' || task.pendingAcceptance !== acceptedReview || plan.cancelled) return
+              if (unresolvedInputs(plan).length) return defer()
+              delivery.callId = exec.callId
               const events = parent.session.snapshotEvents?.() ?? []
-              const anchor = events.findLast(event => event.type === 'assistant/message' &&
-                event.data?.message?.content?.some(block => block.type === 'tool-call' && block.id === exec.callId))
+              const anchor = events.findLast(event => event.type === 'tool/call' && event.data?.callId === exec.callId
+                || event.type === 'assistant/message' && event.data?.message?.content?.some(block => block.type === 'tool-call' && block.id === exec.callId))
                 ?? events.findLast(event => event.type === 'assistant/message')
-              plan.delivery.turn = anchor?.data?.turn ?? null
-              plan.delivery.anchorSeq = deliveryAnchor(parent.session, plan.delivery.turn)
+              delivery.turn = anchor?.data?.turn ?? null
+              delivery.anchorSeq = deliveryAnchor(parent.session, delivery.turn)
             }
-            try { await save() } catch (error) { task.status = 'review'; task.review = null; plan.completion = null; delete plan.delivery; throw error }
+            const before = { issues: clone(task.issues ?? []), review: task.review, completion: plan.completion,
+              delivery: plan.delivery, deliveryOptions: plan.deliveryOptions, deliveryHistory: plan.deliveryHistory }
+            const discard = captureRecordEvents(plan, () => {
+              invalidateCompletion(plan)
+              closeIssues(); task.review = acceptedReview; task.status = 'accepted'; delete task.pendingAcceptance
+              if (presentation) plan.deliveryOptions = presentation
+              remember(plan, 'task.accepted', '主 Agent 已逐条验收通过', task, { findings: task.review.findings })
+              if (delivery) {
+                if (plan.delivery?.status === 'delivered') plan.deliveryHistory = [...(plan.deliveryHistory ?? []), plan.delivery]
+                plan.delivery = delivery; plan.completion = completion
+                remember(plan, 'plan.completed', '所有子任务已验收，计划完成')
+                remember(plan, 'plan.receipt', completionText(completion), undefined, { completion })
+              }
+            })
+            try { await save() } catch (error) {
+              if (task.review === acceptedReview) {
+                task.status = 'review'; task.review = before.review; task.issues = before.issues
+                plan.completion = before.completion; plan.delivery = before.delivery
+                plan.deliveryOptions = before.deliveryOptions; plan.deliveryHistory = before.deliveryHistory
+              }
+              discard()
+              throw error
+            }
             await pump()
           },
           async rollback() {
@@ -2794,7 +3016,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
         : JSON.stringify(args.detail === 'full' ? { ...value, ...(value.context ? { context: compactContext(value.context) } : {}) } : compactResult(value)) }] },
       async execute(args, exec) {
         try {
-          await ready; if (committing.size) await Promise.all(committing.keys()); if (!child) own(exec)
+          await ready; await sessionCommits(expectedRoutes.get(exec.agent?.id)?.plan.sessionId ?? exec.agent?.id); if (!child) own(exec)
           const value = await execute(args, exec), plan = plans.get(exec.agent?.id)
           if (child || !value || typeof value !== 'object') return value
           const action = nextAction(plan, exec.agent.id, value.completion ?? plan?.completion)
@@ -2848,7 +3070,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     if (args.requestReview !== undefined && typeof args.requestReview !== 'boolean') throw new Error('requestReview 必须为布尔值')
     const summary = requireText(args.summary, '阶段结论', 2000), nextStep = requireText(args.nextStep, '下一步', 1000)
     const state = task.supervision, index = state.evidenceIndex ?? Object.fromEntries(state.evidence.map(item => [item.callId, item]))
-    const available = Object.values(index).filter(item => !item.failed && typeof item.callId === 'string').slice(-8).map(item => item.callId)
+    const available = Object.entries(index).filter(([, item]) => !item.failed).slice(-8).map(([id]) => id)
     let problem
     if (!Array.isArray(args.evidence)) problem = 'evidence 必须是 callId 字符串数组，不是对象或单个字符串'
     else if (args.evidence.length < 1 || args.evidence.length > 8) problem = '阶段证据 evidence 必须包含 1~8 个 callId'
@@ -2900,6 +3122,9 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     if (!expected || service('agents')?.get(exec.agent.id) !== exec.agent || expected.handle.settling || expected.handle.controller.signal.aborted) throw new Error('只有当前执行者的子会话身份可以提交报告；任务已结束时不能覆盖')
     const { plan, task } = expected
     if (task.execution) throw new Error('当前执行者已经提交最终报告，不能重复覆盖')
+    if (task.protocolVersion >= 2 && typeof exec.concludeTurn !== 'function') throw new Error('DSH 未提供 concludeTurn，不能保证报告提交后自动结束')
+    const previous = { report: task.report, execution: task.execution, specVerdict: task.specVerdict,
+      qualityVerdict: task.qualityVerdict, issues: task.issues, resolutions: task.resolutions }
     if (!['DONE', 'DONE_WITH_CONCERNS', 'NEEDS_CONTEXT', 'BLOCKED'].includes(args.status)) throw new Error('报告状态无效')
     const summary = requireText(args.summary, '报告摘要', 1000), report = requireText(args.report, '完整报告', 24000)
     const reason = ['NEEDS_CONTEXT', 'BLOCKED'].includes(args.status) ? requireText(args.reason, '阻塞或缺上下文的原因', 2000) : null
@@ -2927,35 +3152,28 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     const reportEvent = () => remember(plan, 'task.reported', summary, task, { execution: clone(task.execution), report,
       ...(task.role === 'reviewer' ? { forAttempt: task.forAttempt, specVerdict: task.specVerdict, qualityVerdict: task.qualityVerdict, issues: task.issues ?? [], resolutions: task.resolutions ?? [] } : {}) })
     if (task.protocolVersion >= 2) {
-      if (typeof exec.concludeTurn !== 'function') { task.execution = null; expected.handle.reportConfirmed.resolve(false); throw new Error('DSH 未提供 concludeTurn，不能保证报告提交后自动结束') }
-      try { await save() } catch (error) { task.execution = null; expected.handle.reportConfirmed.resolve(false); throw error }
+      try { await save() } catch (error) { Object.assign(task, previous); expected.handle.reportConfirmed.resolve(false); throw error }
       stagedResults.set(exec, { handle: expected.handle,
         async commit() {
           if (expected.handle.controller.signal.aborted || task.childId !== exec.agent.id) { expected.handle.reportConfirmed.resolve(false); return }
-          try { task.execution.commitState = 'committed'; reportEvent(); await save(); expected.handle.reportConfirmed.resolve(true) }
-          catch (error) { expected.handle.reportConfirmed.resolve(false); throw error }
+          task.execution.commitState = 'committed'
+          const discard = captureRecordEvents(plan, reportEvent)
+          try { await save(); expected.handle.reportConfirmed.resolve(true) }
+          catch (error) { Object.assign(task, previous); discard(); expected.handle.reportConfirmed.resolve(false); throw error }
         },
         async rollback() {
-          task.execution = null
+          Object.assign(task, previous)
           expected.handle.reportConfirmed.resolve(false)
           remember(plan, 'task.report_rejected', '报告未通过实际工具管线确认，尚不能验收', task)
           await save()
         } })
       exec.concludeTurn()
-    } else { reportEvent(); await save() }
+    } else {
+      const discard = captureRecordEvents(plan, reportEvent)
+      try { await save() } catch (error) { Object.assign(task, previous); discard(); throw error }
+    }
     return { status: args.status, taskId: task.id, attempt: task.attempts, reportPath: task.execution.reportPath }
   }, true)
-  async function canonicalWrite(value) {
-    let current = path.resolve(value)
-    const suffix = []
-    while (true) {
-      try { return path.join(await realpath(current), ...suffix) }
-      catch (error) {
-        if (!['ENOENT', 'ENOTDIR'].includes(error.code) || path.dirname(current) === current) throw error
-        suffix.unshift(path.basename(current)); current = path.dirname(current)
-      }
-    }
-  }
   routeTool('delegation_execute', '主控在托管期间执行独立范围的 Shell 命令。必须提供原生 arguments.workdir 和非空 writes（相对 workdir），不得与本计划任何任务的写入范围重叠。使用当前 pwsh/bash 参数定义。转后台时返回 running，由程序收取退出结果。同一计划一次执行一条。writes 是协作范围声明，命令须遵守它；此入口不是文件系统沙箱，仍使用宿主既有权限。结果不作为子任务验收证据。', {
     tool: { type: 'string', enum: ['pwsh', 'bash'] }, arguments: { type: 'object', additionalProperties: true }, writes: array(string),
   }, ['tool', 'arguments', 'writes'], async (args, exec) => {
@@ -2968,16 +3186,19 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     if (!['pwsh', 'bash'].includes(args.tool)) throw new Error('主控命令只接受 pwsh 或 bash')
     if (!args.arguments || typeof args.arguments !== 'object' || Array.isArray(args.arguments)) throw new Error('arguments 必须是原生工具参数对象')
     const declared = strings(args.writes, '主控写入范围', false)
-    if (declared.some(value => /[*?]/.test(value))) throw new Error('主控写入范围必须是明确路径，不接受通配符')
     const workdir = requireText(args.arguments.workdir, 'arguments.workdir', 4000)
     const controller = new AbortController(), settled = Promise.withResolvers()
     coordinatorCommands.set(plan, { controller, settled: settled.promise })
     try {
       const cwd = await realpath(path.resolve(parent.session?.header?.cwd ?? plan.cwd ?? process.cwd(), workdir))
       if (!(await lstat(cwd)).isDirectory()) throw new Error('workdir 必须是已存在目录')
-      const writes = await Promise.all(declared.map(value => canonicalWrite(path.resolve(cwd, value))))
-      const protectedWrites = await Promise.all(plan.tasks.flatMap(task => task.writes).map(value => canonicalWrite(writeScope(path.resolve(plan.cwd ?? cwd, value)))))
-      if (overlaps({ writes }, { writes: protectedWrites })) throw new Error('主控声明的写入范围与托管任务重叠，请同步原执行者或等待计划结束')
+      const absoluteWrites = declared.map(value => absolutePath(value, cwd))
+      if (absoluteWrites.some(value => globIndex(value) >= 0)) throw new Error('主控写入范围必须是明确路径，不接受通配符')
+      const writes = absoluteWrites.map(canonicalWrite)
+      const protectedWrites = plan.tasks.flatMap(task => task.writes.map(value => writeScope(value, plan.cwd ?? cwd)))
+      if (writes.some(value => protectedWrites.some(scope => overlapScopes({ root: normalizedPath(value) }, scope)))) {
+        throw new Error('主控声明的写入范围与托管任务重叠，请同步原执行者或等待计划结束')
+      }
       const nativeArgs = { ...clone(args.arguments), workdir: cwd }
       validateChecks([{ id: '主控', checks: [{ tool: args.tool, arguments: nativeArgs }] }], parent, exec.toolSet)
       if (plan.cancelled || closed || controller.signal.aborted) throw new Error('主控命令已取消')
@@ -2992,11 +3213,19 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
   }, ['operation'], async (args, exec) => {
     if (Object.keys(args).some(key => !['operation', 'directory'].includes(key))) throw new Error('检查参数只接受 operation 和 directory，不接受命令脚本')
     if (!['list', 'git_status', 'runtime_versions'].includes(args.operation)) throw new Error('检查操作只能是 list、git_status 或 runtime_versions')
-    const parent = own(exec), cwd = parent.session?.header?.cwd
+    const parent = own(exec), cwd = parent.session?.header?.cwd ?? service('sessions')?.get(parent.id)?.header?.cwd
     if (args.directory !== undefined) requireText(args.directory, '检查目录', 4000)
-    if (!args.directory && !cwd) throw new Error('当前会话未提供目录，请指定 directory')
-    const directory = path.resolve(cwd ?? process.cwd(), args.directory ?? '.')
-    const literal = "'" + directory.replaceAll("'", "''") + "'"
+    let directory = cwd ?? null
+    if (args.operation !== 'runtime_versions' || args.directory !== undefined) {
+      if (!cwd) throw new Error('当前会话未提供工作区，无法检查目录')
+      const root = await realpath(cwd)
+      directory = await realpath(path.resolve(root, args.directory ?? '.'))
+      const relative = path.relative(root, directory)
+      if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) throw new Error('检查目录必须在当前会话工作区内')
+      if (!(await lstat(directory)).isDirectory()) throw new Error('检查目标必须是目录')
+    }
+    // PowerShell also recognizes Unicode quotes. Pass the path as encoded data.
+    const literal = directory === null ? null : `([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${Buffer.from(directory).toString('base64')}')))`
     const command = args.operation === 'list'
       ? `Microsoft.PowerShell.Management\\Get-ChildItem -LiteralPath ${literal} -Force | Microsoft.PowerShell.Utility\\Select-Object -First 200 Name,Mode,Length`
       : args.operation === 'git_status'
@@ -3097,19 +3326,19 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     }
     if (args.decisionReason !== undefined) await recordDecision({ mode: 'delegate', reason: args.decisionReason, relation: args.relation, messageId: args.messageId }, exec)
     if (plans.get(parent.id) !== previous) throw new Error('当前计划已变更，请读取 delegation_status 后继续')
+    let oldest
     if (!previous && plans.size >= MAX_PLANS) {
-      const oldest = [...plans.values()].filter(plan => ['accepted', 'cancelled'].includes(planStatus(plan)) &&
+      oldest = [...plans.values()].filter(plan => ['accepted', 'cancelled'].includes(planStatus(plan)) &&
         (!plan.cancellation?.cleanup || plan.cancellation.cleanup.status === 'completed')).sort((a, b) => a.updatedAt - b.updatedAt)[0]
       if (!oldest) throw new Error(`已有 ${MAX_PLANS} 个未完成计划，请先完成或取消`)
-      plans.delete(oldest.sessionId)
     }
     if (cwd) for (const task of validated.tasks) task.writes = task.writes.map(value => path.resolve(cwd, value))
     const source = sourceOf(parent.id)
+    const previousEntry = decisions.get(parent.id), previousUsage = usageLedger.snapshot(parent.id)
     if (validated.requirements) {
       if (!source?.messageId) throw new Error('登记原需求需要本会话真实用户消息来源；先用 delegation_decide 关联需求')
       const entry = decisions.get(parent.id) ?? { sessionId: parent.id, source: clone(source), revision: clone(source) }
-      entry.requirements = { requestId: source.messageId, items: clone(validated.requirements) }
-      decisions.set(parent.id, entry)
+      decisions.set(parent.id, { ...entry, requirements: { requestId: source.messageId, items: clone(validated.requirements) } })
     }
     const routing = getRoute(parent.id)
     const sessionTitle = service('sessionTitle')?.get(parent.session)?.title
@@ -3121,8 +3350,25 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       ...(typeof sessionTitle === 'string' ? { sessionTitle } : {}), ...(cwd ? { cwd } : {}), sessionId: parent.id,
       createdAt: Date.now(), updatedAt: Date.now(), autoDispatch: false, cancelled: false, cancelledBy: null, dispatchWait: null }
     remember(plan, 'plan.created', '计划已建立，共 ' + plan.tasks.length + ' 个子任务')
-    plans.set(parent.id, plan); await save()
-    return args.start ? runPlan({}, exec) : { plan: snapshot().find(plan => plan.sessionId === parent.id) }
+    if (oldest) plans.delete(oldest.sessionId)
+    plans.set(parent.id, plan)
+    try { await save() }
+    catch (error) {
+      if (plans.get(parent.id) === plan) {
+        if (previous) plans.set(parent.id, previous); else plans.delete(parent.id)
+        if (oldest) plans.set(oldest.sessionId, oldest)
+        if (validated.requirements) {
+          const entry = decisions.get(parent.id)
+          if (previousEntry?.requirements && entry) entry.requirements = previousEntry.requirements
+          else if (entry) delete entry.requirements
+        }
+        usageLedger.forget(parent.id); usageLedger.restore(previousUsage)
+      }
+      pendingRecords.delete(plan.archive.id)
+      refreshCoordinationTools(parent); onChange(parent.id)
+      throw error
+    }
+    return args.start ? runPlan({}, exec) : { plan: snapshotPlan(plan) }
   })
   async function runPlan(_args, exec) {
     const { plan, parent } = ownPlan(exec)
@@ -3152,9 +3398,10 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     }
     await preflight(plan, parent, exec.signal)
     plan.wakeSuppressed = false
+    for (const task of targetsOf(plan)) if (task.resultNotification) scheduleResultNotification(plan, task)
     plan.autoDispatch = true; remember(plan, 'plan.started', '开始按依赖与并发限制执行计划')
     await save(); const failure = await pump(); if (failure) throw failure
-    return { plan: snapshot().find(item => item.sessionId === plan.sessionId) }
+    return { plan: snapshotPlan(plan) }
   }
   routeTool('delegation_run', '启动已经建立但未启动的计划，或在明确处理问题后继续原计划。新委派优先用 delegation_plan 的 start:true 一次完成。按依赖和全局并发限制派单；dispatchWait 时等通知，不反复调用。失败不自动重试，仍执行原模型、预算和恢复校验。', {}, [], runPlan)
   routeTool('delegation_status', '查询当前会话消息与计划摘要，无计划也可调用。context 返回消息摘要和真实 messageId；长消息以 messageId、detail:full 读取本会话完整原文，不能混用任务参数。旧计划回执仅作历史背景，按顶层 nextAction 继续。taskId、detail:full 读取一个任务详情；checkIndex 可分段读取验证原文，offset 从 0 开始，limit 默认 4000、最多 8000，按 nextOffset 继续。', {
@@ -3195,15 +3442,24 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       for (const target of task.audit ? [task, task.audit] : [task]) if (target.supervision) delete target.supervision.evidenceIndex
       return { status: planStatus(plan), task, coordinationIssue: clone(plan.coordinationIssue ?? null), storageError }
     }
-    return { plan: snapshot().find(item => item.sessionId === plan.sessionId), storageError }
+    return { plan: snapshotPlan(plan), storageError }
   })
   routeTool('delegation_wait', '无其他可验证任务时等待子代理或后台命令的结果，不调用模型轮询。第一项结果或用户新消息到达即返回；不消耗纠偏次数。用户取消优先。', {}, [], async (_args, exec) => {
     const { plan, parent } = ownPlan(exec)
     await reconcileCommands(plan, parent.session)
     const notifications = await waitForResults(plan, parent, exec.signal)
-    exec.signal?.throwIfAborted()
+    if (exec.signal?.aborted || plan.wakeSuppressed || plan.cancelled) {
+      await confirmWaitResults(notifications, false)
+      exec.signal?.throwIfAborted()
+      return { plan: snapshotPlan(plan), notifications: [] }
+    }
+    if (notifications.some(item => item.notice)) stagedResults.set(exec, {
+      acceptanceSessionId: plan.sessionId,
+      commit: () => confirmWaitResults(notifications, !exec.signal?.aborted && !plan.cancelled),
+      rollback: () => confirmWaitResults(notifications, false),
+    })
     deliverSupervision(plan, parent)
-    return { plan: snapshotPlan(plan), notifications }
+    return { plan: snapshotPlan(plan), notifications: notifications.map(item => item.text) }
   })
   routeTool('delegation_verify', '主控按顺序验证已返回任务，返回证据 ref 和标准 C1、C2。转后台时返回 running，请用 delegation_wait 等待原结果。再次批量验证会从待执行步骤接续；指定 checkIndex（从 0 开始）重验单项。验证后仍须逐条验收。', { taskId: string, checkIndex: { type: 'integer', description: '省略时执行或接续批量检查；指定时仅执行该步骤，从 0 开始。' } }, ['taskId'], verify)
   routeTool('delegation_audit', '对已返回任务安排一个独立只读审查。reviewPolicy 为 independent 时自动安排，coordinator 由主控验证验收；未填写时兼容 complex 自动审查。重复请求不重复开启；失败重试须说明已处理的原因，受启动预算与次数限制。', {
@@ -3331,6 +3587,16 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     cancellingPlans.set(plan, operation)
     return operation
   })
+  async function readDeliveries(sessionId, seq) {
+    await ready; if (writing) await writing
+    const archived = await records.readDeliveries(sessionId, seq)
+    const plan = plans.get(sessionId), byReceipt = new Map(archived.map(item => [item.receiptId, item]))
+    for (const item of [...(plan?.deliveryHistory ?? []), ...(plan?.delivery ? [plan.delivery] : [])]) {
+      if (item.anchorSeq === seq) byReceipt.set(item.receiptId, item)
+      else byReceipt.delete(item.receiptId)
+    }
+    return clone([...byReceipt.values()].sort((a, b) => (a.messageSeq ?? Infinity) - (b.messageSeq ?? Infinity)))
+  }
   return {
     ready, snapshot, observe, allowsVerification, decisionFor, decisionCurrent, decisionGuidance, recoverDecision, sourceOf, revisionOf,
     refreshCoordinationTools, guardCoordination, coordinatorWriteBlock, recordCoordinationFailure, modelRoutingState, checkGuidance, teamGuidance,
@@ -3338,12 +3604,13 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       return ['delegation_verify', 'delegation_review'].includes(name) && Boolean(coordinationRestrictions.get(sessionId)?.names.includes(name))
     },
     pendingMessages: id => clone(pendingMessages(id)), historicalMessages: id => clone(historicalMessages(id)),
-    requestContext: sessionId => clone(decisions.get(sessionId) ?? null), supervisionPolicy: SUPERVISION_POLICY,
+    requestContext: sessionId => clone(decisions.get(sessionId) ?? null), hasRequestContext: sessionId => decisions.has(sessionId), supervisionPolicy: SUPERVISION_POLICY,
     requestUsage(sessionId) { const entry = usageFor(sessionId); return entry ? clone(entry) : null },
-    requestUsages(sessionId = null) { return usageLedger.snapshot().filter(entry => sessionId === null || entry.sessionId === sessionId) },
+    requestUsages(sessionId = null) { return usageLedger.snapshot(sessionId) },
     guardChild(exec) {
       const expected = expectedRoutes.get(exec.agent?.id)
-      const task = expected?.task ?? [...plans.values()].flatMap(targetsOf).find(item => item.childId === exec.agent?.id)
+      const task = expected?.task ?? savedChild(exec.agent?.id)
+      if (expected?.handle.controller.signal.aborted || !expected && childNeedsCleanup(task)) return CHILD_CLEANUP_BLOCK
       if (task?.protocolVersion >= 2 && task.execution) return task.execution.commitState === 'committed'
         ? '[DSH Agentrix] 报告已提交，子回合正在结束，不能继续执行工具。' : '[DSH Agentrix] 报告正在确认，不能继续执行工具。'
       if (!expected) return undefined
@@ -3353,20 +3620,29 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       if (COORDINATOR_TOOLS.has(exec.name)) return '[DSH Agentrix] 此入口仅供主控。子代理读取使用 read/grep/glob，阶段进度使用 delegation_checkpoint，最终结果使用 delegation_report。'
       if (['subagent', 'subagent_fork', 'spawn_teammate', ...(getConfig().delegationTools ?? [])].includes(exec.name)) return '[DSH Agentrix] 执行者和审查者不能继续委派。'
       if (expected.task.role === 'reviewer' && !REVIEW_TOOLS.has(exec.name)) return '[DSH Agentrix] 独立审查只允许只读检索、阶段记录和最终报告；命令与实际验证由主控执行。'
+      if (!task.writes.length && isShell(exec.name)) return '[DSH Agentrix] 此任务为只读，命令验证由主控执行。请使用 read/grep/glob 核对文件。'
+      const targets = fileWriteTargets(exec.name, exec.arguments)
+      if (targets) {
+        const cwd = exec.agent.session?.header?.cwd ?? expected.plan.cwd
+        try {
+          const scopes = task.writes.map(value => writeScope(value, expected.plan.cwd ?? cwd))
+          if (!targets.length || !targets.every(target => {
+            const actual = normalizedPath(canonicalWrite(absolutePath(target, cwd)))
+            return scopes.some(scope => within(scope.root, actual) && (scope.glob === null ||
+              path.matchesGlob(actual.slice(scope.root.length + 1), process.platform === 'win32' ? scope.glob.toLowerCase() : scope.glob)))
+          })) return '[DSH Agentrix] 文件工具的全部目标必须在本任务声明的写入范围内。'
+        } catch { return '[DSH Agentrix] 无法确认文件工具的实际写入路径，未执行。' }
+      }
       if (task.supervision) { task.supervision.lastActivityAt = Date.now(); task.supervision.activity = { kind: 'tool', tool: exec.name, at: Date.now() }; backgroundSave(); onChange(expected.plan.sessionId) }
     },
     async history(before) { await ready; if (writing) await writing; return records.history(before) },
-    async readDelivery(sessionId, seq) {
-      await ready; if (writing) await writing
-      const delivery = plans.get(sessionId)?.delivery
-      if (typeof sessionId === 'string' && Number.isSafeInteger(seq) && seq >= 0 && delivery?.anchorSeq === seq) return clone(delivery)
-      return records.readDelivery(sessionId, seq)
-    },
+    readDeliveries,
+    async readDelivery(sessionId, seq) { return (await readDeliveries(sessionId, seq)).at(-1) ?? null },
     async readArchive(id) {
       await ready
       const plan = [...plans.values()].find(plan => plan.archive?.id === id)
       if (plan) {
-        if (!pendingRecords.has(id)) pendingRecords.set(id, { plan, events: [] })
+        markRecord(plan)
         await save()
       }
       return records.read(id)
@@ -3433,10 +3709,13 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       }))
       await pumping
       await Promise.allSettled([...noteWrites.values()])
-      for (const dispose of disposers.reverse()) dispose?.()
-      for (const restriction of coordinationRestrictions.values()) restriction.dispose()
+      const cleanup = dispose => {
+        try { dispose?.() } catch (error) { console.warn('[dsh-delegation-first] 插件资源清理失败：%s', messageOf(error)) }
+      }
+      for (const dispose of disposers.reverse()) cleanup(dispose)
+      for (const restriction of coordinationRestrictions.values()) cleanup(restriction.dispose)
       coordinationRestrictions.clear()
-      for (const schema of reportSchemas.values()) schema.dispose()
+      for (const schema of reportSchemas.values()) cleanup(schema.dispose)
       reportSchemas.clear()
       live.clear(); expectedRoutes.clear(); permits.clear(); waitingParents.clear(); inboxes.clear(); if (!recoveryFailed) await save()
     },

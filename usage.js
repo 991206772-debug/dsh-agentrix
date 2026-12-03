@@ -54,7 +54,8 @@ export function createUsageLedger() {
       }
       return true
     },
-    snapshot: () => [...current.values()].map(clone),
+    snapshot: (sessionId = null) => sessionId === null ? [...current.values()].map(clone) : current.has(sessionId) ? [clone(current.get(sessionId))] : [],
+    forget(sessionId) { current.delete(sessionId) },
     restore(entries = [], replace = false) {
       if (replace) current.clear()
       for (const entry of entries) if (typeof entry?.sessionId === 'string' && typeof entry.requestId === 'string' && Array.isArray(entry.roles)) {

@@ -19,13 +19,14 @@ const nonzeroBackground = scenario === 'background-nonzero'
 const reloadBackground = scenario === 'background-reload'
 let buildWorkdir, buildCommand, buildArtifact
 if (maven) {
-  const { DSH_ACCEPTANCE_PROJECT } = process.env
+  const { DSH_ACCEPTANCE_PROJECT, DSH_ACCEPTANCE_ARTIFACT } = process.env
   assert.ok(DSH_ACCEPTANCE_PROJECT && path.isAbsolute(DSH_ACCEPTANCE_PROJECT))
+  assert.ok(DSH_ACCEPTANCE_ARTIFACT, 'DSH_ACCEPTANCE_ARTIFACT is required for background-maven')
   const config = JSON.parse(await readFile(path.join(DSH_ACCEPTANCE_PROJECT, 'devflow.json'), 'utf8'))
   assert.equal(config.commands.build.command, 'mvn clean package -DskipTests')
   buildWorkdir = path.join(DSH_ACCEPTANCE_PROJECT, config.commands.build.cwd)
   buildCommand = config.commands.build.command
-  buildArtifact = path.join(DSH_ACCEPTANCE_PROJECT, 'epoint-web-v9.5.2', 'target', 'epoint-web.war')
+  buildArtifact = path.resolve(DSH_ACCEPTANCE_PROJECT, DSH_ACCEPTANCE_ARTIFACT)
 }
 if (!process.env.DSH_MODULE_ROOT) throw new Error('DSH_MODULE_ROOT is required')
 const native = name => import(pathToFileURL(path.join(process.env.DSH_MODULE_ROOT, name, 'lib/index.js')).href)
@@ -98,6 +99,7 @@ async function request(endpoint, body) {
   let value
   const route = '/dsh-delegation-first/api/' + endpoint
   await routes.get(route)({ method: body ? 'POST' : 'GET', url: route + '?sessionId=root',
+    headers: { 'content-type': 'application/json' },
     async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify(body)) } },
   { writeHead(code) { assert.equal(code, 200) }, end(text) { value = JSON.parse(text) } })
   return value
@@ -230,7 +232,7 @@ class Adapter extends LlmAdapter {
         checks: [{ tool: 'read', arguments: { file_path: 'owned.txt' } }, { tool: 'pwsh', arguments: { command: "Get-Content -LiteralPath './owned.txt' -Raw", description: '读取工程目录中的实际交付物' } },
           { tool: 'read', arguments: { file_path: independent } }] })
       if (maven) Object.assign(task, { title: '隔离 Maven 构建', outputs: [buildArtifact], writes: [],
-        criteria: ['原样 Maven 命令成功退出并生成 WAR'], acceptance: [{ criterionId: 'C1', evidence: 'execution', checks: [0] }] })
+        criteria: ['原样 Maven 命令成功退出并生成指定产物'], acceptance: [{ criterionId: 'C1', evidence: 'execution', checks: [0] }] })
       if (backgroundScenario) task.checks = [{ tool: 'pwsh', arguments: {
         description: '执行隔离构建检查',
         workdir: buildWorkdir ?? directory,
@@ -303,7 +305,7 @@ class Adapter extends LlmAdapter {
       block = tool('delegation_review', { taskId: 'a', verdict: 'accept',
         ...(scenario === 'delivery-persistence' ? { delivery: { handoff: 'deliver' } } : {}), findings: scenario === 'project-directory'
         ? task.criteria.map((_, index) => ({ criterionId: 'C' + (index + 1), finding: '实际读取及原执行者补充报告符合要求', evidence: [task.checks[index ? 2 : 0].result.ref] }))
-        : [{ criterionId: 'C1', ...(maven ? { status: 'pass', finding: '实际 Maven 构建退出码为 0，已核对 WAR' }
+        : [{ criterionId: 'C1', ...(maven ? { status: 'pass', finding: '实际 Maven 构建退出码为 0，已核对指定产物' }
           : { finding: '实际读取符合要求' }), evidence: [task.checks[0].result.ref] }],
         ...(scenario === 'audited-resolutions' ? { resolutions: task.reworkIds.map(id => ({ id, status: 'ADDRESSED', evidence: [task.checks[0].result.ref] })) } : {}) })
       }

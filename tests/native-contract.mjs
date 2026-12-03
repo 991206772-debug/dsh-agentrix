@@ -20,7 +20,7 @@ const directory = await mkdtemp(path.join(os.tmpdir(), 'dsh-native-contract-'))
 process.env.DSH_HOME = directory
 delete process.env.DSH_DELEGATION_FIRST
 const ctx = new Context(), routes = new Map(), children = [], outputs = [], sections = [], childAgents = new Map()
-const parent = { id: 'root', options: { provider: 'test', model: 'parent' }, session: { header: {}, requestHeader: () => undefined, snapshotEvents: () => [] }, ctx }
+const parent = { id: 'root', options: { provider: 'test', model: 'parent' }, session: { header: { cwd: directory }, requestHeader: () => undefined, snapshotEvents: () => [] }, ctx }
 parent.ctx = createScope(ctx, parent).ctx
 ctx.provide('systemPrompt', { tools() {}, section(section) { sections.push(section); return () => {} } })
 ctx.provide('sessions', { get: id => id === 'root' ? parent.session : childAgents.get(id)?.session })
@@ -92,7 +92,7 @@ try {
   }
   const saveConfig = async body => {
     let status, payload
-    await routes.get('/dsh-delegation-first/api/config')({ method: 'POST', async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify(body)) } },
+    await routes.get('/dsh-delegation-first/api/config')({ method: 'POST', headers: { 'content-type': 'application/json' }, async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify(body)) } },
       { writeHead(code) { status = code }, end(body) { payload = JSON.parse(body) } })
     return { status, payload }
   }
@@ -130,7 +130,7 @@ try {
   await checked('delegation_decide', { mode: 'delegate', reason: '由隔离子任务执行，主控通过原生工具管线核对结果和验收证据。' })
   assert.equal((await call('pwsh')).isError, true)
   assert.equal((await call('subagent')).isError, true)
-  const quotedDirectory = path.join(directory, "quoted '$literal")
+  const quotedDirectory = path.join(directory, "quoted '$literal ‘中文’")
   await mkdir(quotedDirectory)
   const listed = await checked('delegation_inspect', { operation: 'list', directory: quotedDirectory })
   assert.equal(listed.passed, true, JSON.stringify(listed))

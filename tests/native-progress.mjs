@@ -91,6 +91,11 @@ try {
   await state()
   assert.equal((await fetch(origin + '/dsh-delegation-first/api/events')).status, 400)
   assert.equal((await fetch(origin + '/dsh-delegation-first/api/events?sessionId=x', { method: 'POST' })).status, 405)
+  const configRoute = origin + '/dsh-delegation-first/api/config'
+  const saveConfig = headers => fetch(configRoute, { method: 'POST', headers, body: '{"maxParallel":2}' })
+  assert.equal((await saveConfig({ origin, 'content-type': 'text/plain' })).status, 415)
+  assert.equal((await saveConfig({ origin: 'http://localhost:1', 'content-type': 'application/json' })).status, 403)
+  assert.equal((await saveConfig({ origin, 'content-type': 'application/json' })).status, 200)
   const live = await events(agent.id), other = await events('unrelated-session')
   await until(() => live.text.includes(': connected'), 'immediate event connection')
   input('review', '先评审，不改代码', 1)

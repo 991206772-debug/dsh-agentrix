@@ -19,7 +19,8 @@ test('acceptance keeps the current task and actual execution visible above the a
     const header = view.nodes('header')[0]
     assert.match(text(header), /核对视频导入与导出/)
     assert.match(text(header), /子代理协作/)
-    assert.match(text(header), /执行中/)
+    const conclusion = view.nodes('section').find(node => node.props?.['data-acceptance-conclusion'] === 'running')
+    assert.match(text(conclusion), /执行中/)
     assert.doesNotMatch(text(header), /主控直接处理/)
   } finally { view.close(); f.close() }
 })
@@ -50,6 +51,8 @@ const flatten = node => !node ? '' : typeof node !== 'object' ? String(node)
   : node.type === 'style' ? ''
   : typeof node.type === 'function' ? flatten(node.type(node.props))
   : node.children.flat(Infinity).map(flatten).join(' ')
+const acceptancePanel = (view, id) => view.nodes('section').find(node => node.props?.['data-acceptance-panel'] === id)
+const receiptCard = view => view.nodes('div').find(node => node.props?.['data-process-card'] === 'receipt')
 
 test('a cancellation popup answers the native question with one click in its own session', async () => {
   const f = await sidebarFixture()
@@ -186,8 +189,8 @@ test('direct execution renders a conclusion card with decision, execution summar
     const card = view.nodes('section').find(node => node.props?.['data-acceptance-conclusion'])
     assert.equal(card.props['data-acceptance-conclusion'], 'direct')
     assert.equal(card.props['data-tone'], 'blue')
-    const feed = view.nodes('details').find(node => node.props?.['data-acceptance-fold'] === 'feed')
-    assert.equal(feed.props.open, true, 'direct execution expands collaboration activity by default')
+    assert.equal(acceptancePanel(view, 'process').props.hidden, false, 'direct execution opens the process panel by default')
+    assert.ok(view.nodes('section').some(node => node.props?.['data-collaboration-feed'] === ''))
   } finally { view.close(); f.close() }
 })
 
@@ -232,8 +235,7 @@ test('in-progress conclusion uses returned counts, real task chips and a concret
     assert.match(flatten(chips), /生成四段成片 · 已验收/)
     assert.match(flatten(chips), /拼接转场 · 执行中/)
     assert.match(flatten(chips), /交付说明 · 等待前置/)
-    const receipt = view.nodes('details').find(node => node.props?.['data-acceptance-fold'] === 'receipt')
-    assert.match(flatten(receipt), /尚未生成/)
+    assert.match(flatten(receiptCard(view)), /尚无验收回执/)
     assert.equal(view.button('复制结论'), undefined, 'copy is only offered for accepted receipts')
   } finally { view.close(); f.close() }
 })
@@ -256,7 +258,7 @@ test('task cards are real accordions: first open, others collapsed, polling neve
     assert.equal(cards()[0].props.open, true, 'only the first task accordion opens by default')
     assert.equal(cards()[1].props.open, undefined, 'other tasks are uncontrolled, so a user can open them')
     assert.equal(cards()[2].props.open, undefined)
-    const heads = view.nodes('summary').filter(node => node.props?.className === 'ddf-acc-task-head')
+    const heads = cards().map(card => card.children.find(node => node?.type === 'summary'))
     assert.equal(heads.length, 3)
     assert.ok(view.nodes('span').some(node => node.props?.className === 'ddf-acc-task-chev'), 'each summary has a chevron')
     assert.match(flatten(heads[0]), /生成四段成片.*已验收/)
@@ -267,18 +269,18 @@ test('task cards are real accordions: first open, others collapsed, polling neve
     assert.match(flatten(firstBody), /✓ 通过/)
     assert.equal(view.nodes('table').filter(node => node.props?.className === 'ddf-acc-criteria').length, 3,
       'collapsed bodies still contain their criteria tables')
-    // The duplicate "current request" hero lives in the decision fold, never
-    // at the top of the task list.
-    const foldBody = id => view.nodes('details').find(node => node.props?.['data-acceptance-fold'] === id)
-      .children.find(node => node?.props?.className === 'ddf-acc-fold-body')
-    const hasHero = body => body.children.flat(Infinity).some(node => node?.props?.className === 'ddf-board-hero')
-    assert.equal(hasHero(foldBody('tasks')), false)
-    assert.equal(hasHero(foldBody('decision')), true)
+    const panel = id => view.nodes('section').find(node => node.props?.['data-acceptance-panel'] === id)
+    const hasHero = node => node?.props?.className === 'ddf-board-hero' || Boolean(node?.children?.flat(Infinity).some(hasHero))
+    assert.equal(hasHero(panel('tasks')), false)
+    assert.equal(hasHero(panel('process')), true)
+    plan.tasks[2].status = 'failed'
+    plan.tasks[2].error = '当前检查失败'
     // A 3-second poll re-renders the page; no card gains or loses a controlled open value.
     await view.tick()
-    assert.equal(cards()[0].props.open, true)
-    assert.equal(cards()[1].props.open, undefined)
-    assert.equal(cards()[2].props.open, undefined)
+    const taskCard = id => cards().find(item => item.props['data-acceptance-task'] === id)
+    assert.equal(taskCard('a').props.open, true)
+    assert.equal(taskCard('b').props.open, undefined)
+    assert.equal(taskCard('c').props.open, undefined)
   } finally { view.close(); f.close() }
 })
 
@@ -305,12 +307,15 @@ test('completed conclusion shows receipt, deliverables, evidence and a three-col
     assert.match(cardText, /已完成/)
     assert.match(cardText, /已验收 1\/1/)
     assert.match(cardText, /回执 #d1f0c3/)
-    assert.match(cardText, /exports\/成片\.mp4/)
-    assert.match(cardText, /verification-2f1a/)
+    assert.ok(view.nodes('li').some(node => node.props?.['data-acc-file'] === 'exports/成片.mp4'))
+    assert.ok(view.nodes('button').some(node => node.props?.['data-copy-evidence-id'] === 'verification-2f1a'))
     assert.doesNotMatch(cardText, /已返回 1\/1/)
     assert.deepEqual(view.nodes('th').map(flatten), ['验收标准', '实际验证', '结论'])
-    const tasksFold = view.nodes('details').find(node => node.props?.['data-acceptance-fold'] === 'tasks')
-    assert.equal(tasksFold.props.open, true, 'accepted work expands the task evidence fold')
+    assert.equal(acceptancePanel(view, 'tasks').props.hidden, false, 'accepted work opens the task panel by default')
+    view.nodes('button').find(node => node.props?.['data-acceptance-tab'] === 'files').props.onClick()
+    await view.flush()
+    assert.equal(acceptancePanel(view, 'files').props.hidden, false)
+    assert.equal(acceptancePanel(view, 'tasks').props.hidden, true)
     const button = view.nodes('button').find(node => node.props?.['data-copy-conclusion'] === '')
     assert.ok(button)
     await button.props.onClick(); await view.flush()
@@ -342,8 +347,7 @@ test('a scoped plan receipt keeps full-request verification pending in the page,
     assert.equal(card.props['data-acceptance-conclusion'], 'plan_completed')
     assert.equal(card.props['data-tone'], 'amber')
     assert.match(flatten(card), /当前计划已验收，完整需求待核对/)
-    const receipt = view.nodes('details').find(node => node.props?.['data-acceptance-fold'] === 'receipt')
-    assert.match(flatten(receipt), /当前计划已验收，完整需求待核对/)
+    assert.match(flatten(receiptCard(view)), /当前计划已验收，完整需求待核对/)
     assert.doesNotMatch(view.text(), /无需处理|主控已逐条验证并验收全部任务/)
     const button = view.nodes('button').find(node => node.props?.['data-copy-conclusion'] === '')
     assert.ok(button)
@@ -468,7 +472,7 @@ test('partial conclusion lists unfinished work bound to task names from the rece
     assert.match(cardText, /未完成项/)
     assert.match(cardText, /汇总报告 · 主控尚未完成最终验收/)
     assert.match(cardText, /交付说明 · 已取消/)
-    assert.match(cardText, /exports\/a\.mp4/)
+    assert.ok(view.nodes('li').some(node => node.props?.['data-acc-file'] === 'exports/a.mp4'))
     const button = view.nodes('button').find(node => node.props?.['data-copy-conclusion'] === '')
     assert.ok(button)
     await button.props.onClick(); await view.flush()
@@ -484,10 +488,10 @@ test('the empty view shows only a no-request conclusion, with no statistics or f
   try {
     await view.flush()
     assert.match(view.text(), /当前会话还没有需求记录/)
-    assert.match(view.text(), /尚无需求记录/)
+    assert.equal(view.nodes('main')[0].props['data-acceptance-view'], 'empty')
     assert.match(view.text(), /主控收到需求后/)
     assert.doesNotMatch(view.text(), /当前没有托管子代理计划|主控直接处理/)
-    assert.equal(view.nodes('div').filter(node => node.props?.className === 'ddf-focus-stats').length, 0)
+    assert.equal(view.nodes('div').filter(node => node.props?.['data-acc-metrics'] === '').length, 0)
     assert.equal(view.nodes('section').filter(node => node.props?.['data-collaboration-feed'] === '').length, 0)
     assert.equal(view.nodes('textarea').length, 0)
     assert.equal(view.nodes('input').length, 0)
@@ -496,7 +500,7 @@ test('the empty view shows only a no-request conclusion, with no statistics or f
   } finally { view.close(); f.close() }
 })
 
-test('the first screen is header → conclusion → four evidence folds → collaboration activity → footer', async () => {
+test('the conclusion precedes the detail tabs and inactive panels stay hidden', async () => {
   const request = { messageId: 'order-req', text: '整理交付' }
   const plan = { sessionId: 'session-current', source: request, goal: '整理交付', status: 'accepted',
     tasks: [{ id: 'a', title: '整理文件', status: 'accepted', criteria: ['C1 完整'], checks: [], outputs: [] }],
@@ -513,14 +517,13 @@ test('the first screen is header → conclusion → four evidence folds → coll
     assert.ok(header >= 0 && body > header, 'the whole page body follows the sticky header in one column')
     const column = direct[body].children.flat(Infinity).filter(node => node && typeof node === 'object')
     const conclusion = column.findIndex(node => typeof node.type === 'function' && node.props?.conclusion)
-    const folds = column.findIndex(node => node.props?.className === 'ddf-focus-context')
-    const feed = column.findIndex(node => node.props?.['data-acceptance-fold'] === 'feed')
+    const tabs = column.findIndex(node => node.props?.className === 'ddf-acc-seg-wrap')
+    const process = column.findIndex(node => node.props?.['data-acceptance-panel'] === 'process')
     const foot = column.findIndex(node => node.props?.className === 'ddf-acc-footnote')
-    assert.ok(conclusion >= 0 && folds > conclusion && feed > folds && foot > feed)
-    const evidenceFolds = column[folds].children.flat(Infinity).filter(node => node?.props?.['data-acceptance-fold'])
-    assert.deepEqual(evidenceFolds.map(node => node.props['data-acceptance-fold']), ['tasks', 'decision', 'receipt', 'diagnostics'])
-    assert.equal(evidenceFolds[0].props.open, true)
-    assert.ok(!column[feed].props.open, 'collaboration activity stays collapsed for completed work')
+    assert.ok(conclusion >= 0 && tabs > conclusion && process > tabs && foot > process)
+    assert.deepEqual(view.nodes('button').filter(node => node.props?.['data-acceptance-tab']).map(node => node.props['data-acceptance-tab']), ['tasks', 'process'])
+    assert.equal(acceptancePanel(view, 'tasks').props.hidden, false)
+    assert.equal(column[process].props.hidden, true, 'collaboration remains in the process panel')
     assert.match(flatten(column[foot]), /完整过程：Fleet/)
     const styles = view.nodes('style').map(node => node.children.join('')).join('\n')
     assert.match(styles, /--ddf-acc-gutter:max\(24px,calc\(\(100% - 880px\)\/2\)\)/)
@@ -543,9 +546,9 @@ test('acceptance copy is synchronised for the English locale', async () => {
     assert.match(view.text(), /Completed directly by the coordinator/)
     assert.match(view.text(), /No managed plan was created/)
     assert.match(view.text(), /produces no managed acceptance receipt/)
-    assert.match(view.text(), /Tasks and evidence/)
-    assert.match(view.text(), /Coordinator decision and execution/)
-    assert.match(view.text(), /Receipt details/)
+    assert.match(view.text(), /Process & receipt/)
+    assert.match(view.text(), /Coordinator decision & execution/)
+    assert.match(view.text(), /Receipt & diagnostics/)
     assert.match(view.text(), /Runtime diagnostics/)
     assert.match(view.text(), /Collaboration activity/)
     assert.doesNotMatch(view.text(), /主控直接完成|当前没有托管子代理计划|本次需求/)
@@ -851,6 +854,8 @@ test('focused board keeps tasks in a closed drawer and restores current-request 
     assert.equal(drawer()?.props.hidden, true, 'the selected compact design does not start with a full task column')
     view.nodes('button').find(node => node.props?.['data-drawer-toggle'] === '').props.onClick(); await view.flush()
     assert.equal(drawer().props.hidden, false)
+    assert.equal(view.nodes('section').find(node => node.props?.['data-acceptance-panel'] === 'process').props.hidden, false,
+      'the drawer is inside the now-visible process tab')
     assert.equal(drawer().props['data-selected-task'], null)
     assert.ok(view.nodes('button').some(node => node.props?.['data-drawer-toggle'] === ''),
       'the task drawer toggle stays reachable from the Tasks and evidence fold while the whole page scrolls')
@@ -858,6 +863,13 @@ test('focused board keeps tasks in a closed drawer and restores current-request 
     await view.tick()
     assert.equal(drawer().props.hidden, false)
     assert.equal(view.nodes('button').find(node => node.props?.['data-member-filter'] === 'worker:a').props['aria-pressed'], true)
+    const taskTab = view.nodes('button').find(node => node.props?.['data-acceptance-tab'] === 'tasks')
+    const taskToggle = () => view.nodes('button').find(node => node.props?.['data-drawer-toggle'] === '')
+    taskTab.props.onClick(); await view.flush()
+    assert.equal(taskToggle().props['aria-expanded'], false)
+    taskToggle().props.onClick(); await view.flush()
+    assert.equal(acceptancePanel(view, 'process').props.hidden, false)
+    assert.equal(drawer().props.hidden, false)
     session.source = { messageId: 'focus-new', text: '新的直接核查需求' }
     await view.tick()
     assert.equal(drawer().props.hidden, true)
@@ -935,8 +947,9 @@ test('focused board follows and preserves the whole page scroll position', async
     page.props.onScroll({ currentTarget: position }); await view.flush()
     const latest = view.nodes('button').find(node => node.props?.['data-follow-latest'] === '')
     assert.ok(latest)
-    assert.ok(view.nodes('header')[0].children.flat(Infinity).some(node => node?.props?.className === 'ddf-board-actions'
-      && node.children.flat(Infinity).some(child => child?.props?.['data-follow-latest'] === '')))
+    const panel = view.nodes('section').find(node => node.props?.['data-acceptance-panel'] === 'process')
+    assert.ok(panel.children.flat(Infinity).some(node => node?.props?.className === 'ddf-acc-feed-card'
+      && node.children[0]?.children.some(child => child?.props?.['data-follow-latest'] === '')))
     await view.tick()
     assert.equal(position.scrollTop, 100, 'polling preserves a user reading earlier page content')
     latest.props.onClick(); await view.flush()
@@ -2111,9 +2124,10 @@ async function sidebarFixture(initialCatalog = { status: 'ready', value: { group
     setTimeout(fn) { const id = ++sequence; timeouts.set(id, fn); return id },
     clearTimeout(id) { timeouts.delete(id) },
   }
-  vm.runInNewContext(source, { window, AbortSignal, AbortController,
+  vm.runInNewContext(source, { window, AbortSignal, AbortController, URL,
+    ...(options.baseURI ? { document: { baseURI: options.baseURI } } : {}),
     fetch: async (url, request) => {
-      if (url.includes('/api/delivery')) return options.fetchDelivery ? options.fetchDelivery(url) : { ok: true, json: async () => ({ ok: true, delivery: null }) }
+      if (url.includes('/api/delivery')) return options.fetchDelivery ? options.fetchDelivery(url, request) : { ok: true, json: async () => ({ ok: true, delivery: null }) }
       if (url.includes('/api/state') && options.fetchState) return options.fetchState(url, request?.signal)
       if (request?.method === 'POST') posted.push(JSON.parse(request.body))
       const custom = await options.fetchConfig?.(request, config)
@@ -2315,6 +2329,26 @@ test('the four configuration tabs preserve drafts and validate fields using serv
     attempts.props.onChange({ target: { value: '3' } }); await panel.flush()
     assert.equal(panel.button('保存').props.disabled, false)
     assert.match(panel.text(), /有未保存的修改/)
+  } finally { panel.close(); f.close() }
+})
+
+test('locked policy still allows saving execution limits without submitting gate fields', async () => {
+  const f = await sidebarFixture()
+  await f.setConfig({ ...designConfig(), mode: 'fixed', threshold: 0, locked: true, gateLockScope: 'policy' })
+  const panel = f.mountPanel()
+  try {
+    await panel.flush()
+    assert.equal(panel.tree().props['data-locked'], 'false', 'the full panel CSS lock only applies to legacy hosts')
+    const input = name => panel.nodes('input').find(node => node.props.id === 'ddf-' + name)
+    assert.equal(input('threshold').props.disabled, true)
+    panel.button('执行限制').props.onClick(); await panel.flush()
+    assert.equal(input('maxParallel').props.disabled, false)
+    input('maxParallel').props.onChange({ target: { value: '3' } }); await panel.flush()
+    await panel.button('保存').props.onClick(); await panel.flush()
+    const saved = f.posted().at(-1)
+    assert.equal(saved.maxParallel, 3)
+    assert.equal(Object.hasOwn(saved, 'mode'), false)
+    assert.equal(Object.hasOwn(saved, 'threshold'), false)
   } finally { panel.close(); f.close() }
 })
 
@@ -3035,7 +3069,7 @@ test('the no-plan view shows the session name and actual coordinator work separa
     assert.match(view.text(), /主控已直接执行/)
     assert.match(view.text(), /本轮业务操作 12/)
     assert.match(view.text(), /规则评分只给分流建议，不会自动派单/)
-    assert.match(view.text(), /尚无需求记录/)
+    assert.equal(view.nodes('main')[0].props['data-acceptance-view'], 'empty')
     assert.match(view.text(), /当前会话还没有需求记录/)
     assert.doesNotMatch(view.text(), /当前没有托管子代理计划/)
     assert.doesNotMatch(view.text(), /已安排子代理/)
@@ -3230,8 +3264,9 @@ test('collapsed board task details retain the full request, model, checks, evide
   const view = f.mountView('session-current')
   try {
     await view.flush()
-    assert.equal(view.nodes('details').filter(node => node.props?.open && !node.props?.['data-acceptance-fold'] && !node.props?.['data-acceptance-task']).length, 0,
-      'page folds and the first task accordion may start open, but technical task details stay collapsed')
+    assert.equal(view.nodes('details').filter(node => node.props?.open && !node.props?.['data-acceptance-task'] &&
+      !Object.hasOwn(node.props, 'data-acceptance-file-group')).length, 0,
+    'the task panel and file groups may start open while technical task details stay collapsed')
     view.button('任务详情').props.onClick()
     await view.flush()
     for (const value of ['原始需求完整内容', 'message-source', '返回字段完整', 'node --test', 'check-123', '字段验证通过', '符合标准',
@@ -3372,6 +3407,51 @@ test('older assistant actions do not duplicate the live progress card', async ()
     currentAction.close()
   } finally { oldAction.close(); f.close() }
 })
+test('chat keeps the host hook mounted and loads both deliveries from the application base path', async () => {
+  const sessionId = 'session-current', seq = 7
+  const delivery = name => ({ sessionId, anchorSeq: seq, receiptId: name, status: 'delivered',
+    accepted: 1, total: 1, summary: name, remaining: [], files: [], documents: [] })
+  const requests = []
+  const f = await sidebarFixture(undefined, { baseURI: 'http://localhost/embedded/',
+    fetchDelivery: async (url, request) => {
+      requests.push({ url, ...request })
+      return { ok: true, json: async () => ({ ok: true, deliveries: [delivery('第一阶段'), delivery('第二阶段')] }) }
+    } })
+  let hookCalls = 0
+  const useChat = selector => { hookCalls++; return selector({ legacy: { nodes: [{ kind: 'assistant', seq }] } }) }
+  const notice = f.mountNotice(sessionId, null, useChat)
+  try {
+    assert.equal(hookCalls, 1, 'the host hook runs even before the message sequence is set')
+    notice.update({ seq }); await notice.flush()
+    assert.match(notice.text(), /第一阶段.*第二阶段/)
+    assert.equal(requests[0].url, '/embedded/dsh-delegation-first/api/delivery?sessionId=session-current&seq=7')
+    assert.equal(requests[0].cache, 'no-store')
+  } finally { notice.close(); f.close() }
+  assert.equal(requests[0].signal.aborted, true)
+})
+
+test('chat tolerates an incomplete turn snapshot and only requests valid delivery sequences', async () => {
+  const sessionId = 'session-current', seq = 7, requests = []
+  const snapshot = { timeline: { turnOrder: [1] }, locations: { getTurn: () => undefined }, nodes: new Map() }
+  const f = await sidebarFixture(undefined, { fetchDelivery: async url => {
+    requests.push(new URL(url, 'http://localhost').searchParams.get('seq'))
+    return { ok: true, json: async () => ({ ok: true, deliveries: [] }) }
+  } })
+  const useChat = selector => selector(snapshot)
+  const notice = f.mountNotice(sessionId, -1, useChat)
+  try {
+    await notice.flush()
+    assert.deepEqual(requests, [])
+    notice.update({ seq }); await notice.flush()
+    assert.deepEqual(requests, ['7'])
+    snapshot.locations.getTurn = () => ['tail']
+    snapshot.nodes.set('tail', { kind: 'turn-tail' })
+    notice.update({ useChat }); await notice.flush()
+    assert.equal(notice.text(), '')
+    assert.deepEqual(requests, ['7'])
+  } finally { notice.close(); f.close() }
+})
+
 test('final delivery shows accepted content and clickable files outside tool and reasoning disclosures', async () => {
   const delivery = { version: 1, sessionId: 'session-current', anchorSeq: 7, receiptId: 'delivery-receipt', messageId: 'delivery-message', status: 'delivered',
     outcome: 'completed', accepted: 2, total: 2, summary: '文章和改动说明已完成。', remaining: [],
@@ -3435,4 +3515,284 @@ test('failed final delivery retains visible results and distinguishes sending fa
     assert.match(notice.text(), /结果.md/)
     assert.doesNotMatch(notice.text(), /任务失败|(?:请|需要|必须)重新执行子任务/)
   } finally { notice.close(); f.close() }
+})
+
+test('plan_completed removes duplicate status capsules and jumps to files or evidence via metric pills', async () => {
+  const request = { messageId: 'plan-done-req', text: '实现投诉数据汇聚与处置' }
+  const plan = { sessionId: 'session-current', source: request, goal: '实现投诉数据汇聚与处置', status: 'accepted',
+    coverage: { status: 'partial', passed: 1, total: 2, items: [
+      { id: 'R1', text: '实体与建表 SQL', status: 'pass', taskIds: ['sql'] },
+      { id: 'R2', text: '预警阈值热加载', status: 'pending', taskIds: [] },
+    ] },
+    tasks: [{ id: 'sql', title: '实体模型与 SQL', status: 'accepted', criteria: ['C1 字段对齐'],
+      checks: [{ tool: 'schema-diff', result: { passed: true, callId: 'delegation-check-0ea59ecf-de15-4b20-964b-53864953c2fa', at: 100, summary: '7 张实体对齐' } }],
+      outputs: ['src/ComplaintInfo.java'] }],
+    completion: { id: '67b8e6c4', at: 1000, outcome: 'completed', scope: 'plan',
+      coverage: { status: 'partial', passed: 1, total: 2, items: [
+        { id: 'R1', text: '实体与建表 SQL', status: 'pass', taskIds: ['sql'] },
+        { id: 'R2', text: '预警阈值热加载', status: 'pending', taskIds: [] },
+      ] },
+      accepted: 1, total: 1,
+      deliverables: [{ taskId: 'sql', title: '实体模型与 SQL', paths: ['src/ComplaintInfo.java'] }],
+      evidence: ['delegation-check-0ea59ecf-de15-4b20-964b-53864953c2fa'], remaining: [] } }
+  const f = await sidebarFixture(undefined, { fetchState: async () => ({ ok: true, json: async () => structuredClone({ ok: true,
+    sessionId: plan.sessionId, plans: [plan], sessions: [{ sessionId: plan.sessionId, source: request }] }) }) })
+  const view = f.mountView(plan.sessionId)
+  try {
+    await view.flush()
+    assert.equal(view.nodes('div').filter(node => node.props?.className === 'ddf-focus-stats').length, 0)
+    assert.equal(view.nodes('span').filter(node => node.props?.className === 'ddf-acc-badge').length, 0)
+    const card = view.nodes('section').find(node => node.props?.['data-acceptance-conclusion'] === 'plan_completed')
+    assert.equal(card.props['data-tone'], 'amber')
+    assert.equal(view.nodes('details').find(node => node.props?.['data-requirement-coverage'] === '').props.open, true)
+    assert.equal(acceptancePanel(view, 'tasks').props.hidden, false)
+    view.nodes('button').find(node => node.props?.['data-jump-tab'] === 'files').props.onClick()
+    await view.flush()
+    assert.equal(acceptancePanel(view, 'files').props.hidden, false)
+    assert.equal(acceptancePanel(view, 'tasks').props.hidden, true)
+    await view.tick()
+    assert.equal(acceptancePanel(view, 'files').props.hidden, false, '3-second polling preserves the user-selected tab')
+    view.nodes('button').find(node => node.props?.['data-jump-tab'] === 'evidence').props.onClick()
+    await view.flush()
+    assert.equal(acceptancePanel(view, 'evidence').props.hidden, false)
+  } finally { view.close(); f.close() }
+})
+
+test('deliverables group by actual directory, keep full filenames intact, filter and copy', async () => {
+  const paths = [
+    'demo-workspace/demo-api/src/main/java/org/example/books/model/BookRecord.java',
+    'demo-workspace/demo-api/src/main/java/org/example/books/model/BookCategory.java',
+    'demo-workspace/demo-api/src/main/java/org/example/books/model/BookSyncLog.java',
+    'demo-workspace/demo-api/src/main/java/org/example/books/model/BookLoan.java',
+    'demo-workspace/demo-web/config/page-layout.js',
+    'demo-workspace/demo-web/config/table-columns.js',
+    'demo-workspace/demo-admin/config/page-layout.js',
+    'demo-workspace/demo-sql/resources/mysql/V1.0__init_books.sql',
+    'src/user-service.js',
+    'src/team-service.js',
+  ]
+  const plan = { sessionId: 'session-current', source: { messageId: 'files-req', text: '图书目录功能' }, status: 'accepted',
+    tasks: [{ id: 't1', title: '全部实现', status: 'accepted', outputs: paths }],
+    completion: { id: 'files-receipt', at: 1000, outcome: 'completed', accepted: 1, total: 1,
+      deliverables: [{ taskId: 't1', title: '全部实现', paths: [...paths, paths[0]] }], evidence: [], remaining: [] } }
+  const copied = []
+  const f = await sidebarFixture(undefined, { clipboard: async text => { copied.push(text) },
+    fetchState: async () => ({ ok: true, json: async () => structuredClone({ ok: true, sessionId: plan.sessionId, plans: [plan], sessions: [] }) }) })
+  const view = f.mountView(plan.sessionId)
+  try {
+    await view.flush()
+    view.nodes('button').find(node => node.props?.['data-acceptance-tab'] === 'files').props.onClick()
+    await view.flush()
+    const groups = view.nodes('details').filter(node => node.props?.['data-acceptance-file-group'])
+    assert.equal(groups.length, 5)
+    assert.ok(groups.some(group => /user-service\.js.*team-service\.js/.test(flatten(group))))
+    const names = view.nodes('span').filter(node => node.props?.className === 'ddf-acc-file-name').map(flatten)
+    assert.ok(names.includes('BookRecord.java'))
+    assert.ok(names.includes('V1.0__init_books.sql'))
+    assert.equal(names.filter(name => name === 'page-layout.js').length, 2)
+    assert.equal(flatten(view.nodes('button').find(node => node.props?.['data-jump-tab'] === 'files')).match(/\d+/)?.[0], String(paths.length))
+    const search = view.nodes('input').find(node => node.props?.type === 'search')
+    assert.ok(search)
+    search.props.onChange({ target: { value: 'SyncLog' } })
+    await view.flush()
+    assert.deepEqual(view.nodes('li').filter(node => node.props?.['data-acc-file']).map(node => node.props['data-acc-file']), [paths[2]])
+    await view.nodes('button').find(node => node.props?.['data-acc-copy'] === paths[2]).props.onClick()
+    await view.flush()
+    assert.equal(copied[0], paths[2])
+    view.nodes('button').find(node => node.props?.['data-toggle-file-group'] === '').props.onClick()
+    await view.flush()
+    assert.equal(view.nodes('details').filter(node => node.props?.['data-acceptance-file-group']).length, 0)
+    await view.nodes('button').find(node => node.props?.['data-copy-all-files'] === '').props.onClick()
+    await view.flush()
+    assert.equal(copied[1], paths[2])
+  } finally { view.close(); f.close() }
+})
+
+test('acceptance evidence resolves human-readable descriptions and toggles full UUID visibility', async () => {
+  const uuid = 'delegation-check-0ea59ecf-de15-4b20-964b-53864953c2fa'
+  const plan = { sessionId: 'session-current', source: { messageId: 'ev-req', text: '核对证据映射' }, status: 'accepted',
+    tasks: [{ id: 't1', title: '实体与 SQL 校验', status: 'accepted',
+      checks: [{ tool: 'schema-diff', result: { passed: true, callId: uuid, at: 100, summary: '7 张核心实体字段与建表 SQL 一致' } }] }],
+    completion: { id: 'ev-receipt', at: 1000, outcome: 'completed', accepted: 1, total: 1,
+      deliverables: [{ taskId: 't1', paths: ['demo/check.sql'] }], evidence: [uuid], remaining: [] } }
+  const copied = []
+  const f = await sidebarFixture(undefined, { clipboard: async text => {
+    if (copied.length) throw new Error('clipboard denied')
+    copied.push(text)
+  },
+    fetchState: async () => ({ ok: true, json: async () => structuredClone({ ok: true, sessionId: plan.sessionId, plans: [plan], sessions: [] }) }) })
+  const view = f.mountView(plan.sessionId)
+  try {
+    await view.flush()
+    view.nodes('button').find(node => node.props?.['data-acceptance-tab'] === 'evidence').props.onClick()
+    await view.flush()
+    const row = view.nodes('div').find(node => node.props?.['data-acc-evidence-item'] === uuid)
+    assert.ok(row)
+    assert.match(flatten(row), /7 张核心实体字段与建表 SQL 一致/)
+    assert.match(flatten(row), /实体与 SQL 校验/)
+    assert.match(flatten(row), /schema-diff/)
+    const idBtn = () => view.nodes('button').find(node => node.props?.['data-copy-evidence-id'] === uuid)
+    assert.equal(flatten(idBtn()).trim(), '#0ea59ecf')
+    view.nodes('button').find(node => node.props?.['data-toggle-evidence-uuid'] === '').props.onClick()
+    await view.flush()
+    assert.equal(flatten(idBtn()).trim(), uuid)
+    await idBtn().props.onClick()
+    await view.flush()
+    assert.equal(copied[0], uuid)
+    assert.match(flatten(acceptancePanel(view, 'evidence')), /已复制证据 ID/)
+    assert.doesNotMatch(flatten(acceptancePanel(view, 'files')), /已复制证据 ID/)
+    await idBtn().props.onClick(); await view.flush()
+    const notice = view.nodes('span').find(node => node.props?.['data-copy-status'] === 'failed')
+    assert.match(flatten(notice), /复制失败/)
+    assert.doesNotMatch(flatten(acceptancePanel(view, 'files')), /复制失败/)
+  } finally { view.close(); f.close() }
+})
+
+test('raw tool XML, source walls and grep logs collapse behind human-readable summaries in task tables and evidence', async () => {
+  const nodesIn = (node, type) => {
+    const out = []
+    const walk = cur => {
+      if (!cur || typeof cur !== 'object') return
+      if (Array.isArray(cur)) return cur.forEach(walk)
+      if (typeof cur.type === 'function') return walk(cur.type(cur.props))
+      if (cur.type === type) out.push(cur)
+      walk(cur.children)
+    }
+    walk(node)
+    return out
+  }
+  const readXml = '<path>D:\\demo-workspace\\demo-api\\src\\main\\java\\org\\example\\books\\BookRecord.java</path> <type>file</type> <content> 1: package org.example.books;\n2: public class BookRecord extends BaseEntity {}</content>'
+  const grepLog = 'Found 7 matches demo-workspace/demo-api/src/main/java/org/example/books/BookCategory.java Line 14: @Entity(table = "demo_category")'
+  const shortSummary = '7 个实体均继承 BaseEntity 且使用 @Entity 注解'
+  const source = { messageId: 'msg-raw-1', text: '实现图书目录实体' }
+  const body = { ok: true, sessionId: 'session-current', plans: [{
+    sessionId: 'session-current', protocolVersion: 2, source, createdAt: 100, goal: '实现图书目录实体', status: 'accepted',
+    tasks: [{
+      id: 'api-entity', title: '后端实体与 Service 接口', status: 'accepted', attempts: 1, model: { provider: 'fixture', model: 'demo-worker' },
+      criteria: ['继承 BaseEntity', '扫描实体注解', '字段规范'],
+      outputs: ['demo-api/src/main/java/org/example/books/BookRecord.java'],
+      acceptance: [
+        { criterionId: 'C1', evidence: 'static', checks: [2] },
+        { criterionId: 'C2', evidence: 'static', checks: [0] },
+        { criterionId: 'C3', evidence: 'static', checks: [1] },
+      ],
+      review: { findings: [
+        { criterion: 0, status: 'pass', finding: '继承正确', evidence: ['chk-read-1'] },
+        { criterion: 1, status: 'pass', finding: '注解已核对', evidence: ['chk-grep-2'] },
+        { criterion: 2, status: 'pass', finding: '字段已核对', evidence: ['chk-short-3'] },
+      ] },
+      checks: [
+        { tool: 'grep', arguments: { pattern: '@Entity' }, result: { passed: true, attempt: 1, callId: 'chk-grep-2', summary: grepLog } },
+        { tool: 'read', arguments: { file_path: 'docs/schema.md' }, result: { passed: true, attempt: 1, callId: 'chk-short-3', summary: shortSummary } },
+        { tool: 'read', arguments: { file_path: 'demo-api/src/main/java/org/example/books/BookRecord.java' }, result: { passed: true, attempt: 1, callId: 'chk-read-1', summary: readXml } },
+      ],
+    }],
+    completion: { id: 'receipt-raw', outcome: 'completed', accepted: 1, total: 1, at: Date.now(), deliverables: [], evidence: ['chk-read-1', 'chk-grep-2'], remaining: [] },
+  }], sessions: [{ sessionId: 'session-current', source }] }
+  const f = await sidebarFixture(undefined, { fetchState: async () => ({ ok: true, json: async () => structuredClone(body) }) })
+  const view = f.mountView('session-current')
+  try {
+    await view.flush()
+    const tasksPanel = view.nodes('section').find(node => node.props?.['data-acceptance-panel'] === 'tasks')
+    assert.ok(tasksPanel, 'tasks panel should mount')
+    const tableCells = nodesIn(tasksPanel, 'td')
+    const cellText = td => flatten({ children: td.children.filter(child => child?.type !== 'details') })
+    assert.match(cellText(tableCells[0]), /C1.*继承 BaseEntity/)
+    assert.match(cellText(tableCells[1]), /读取并核查文件：BookRecord\.java/)
+    assert.doesNotMatch(cellText(tableCells[1]), /package org\.example\.books/)
+    assert.match(cellText(tableCells[2]), /通过/)
+    assert.match(cellText(tableCells[4]), /检索命中 7 处/)
+    assert.match(cellText(tableCells[7]), /7 个实体均继承 BaseEntity/)
+    const rawDisclosures = nodesIn(tasksPanel, 'details').filter(node => node.props?.['data-raw-output'] === '')
+    assert.equal(rawDisclosures.length, 2, 'only noisy XML/grep outputs wrap raw logs; short summary stays clean')
+    for (const details of rawDisclosures) assert.ok(!details.props?.open)
+    assert.match(flatten(nodesIn(rawDisclosures[0], 'pre')[0]), /public class BookRecord extends BaseEntity/)
+
+    view.nodes('button').find(node => node.props?.['data-acceptance-tab'] === 'evidence').props.onClick()
+    await view.flush()
+    const evPanel = view.nodes('section').find(node => node.props?.['data-acceptance-panel'] === 'evidence')
+    const evRows = nodesIn(evPanel, 'div').filter(node => node.props?.className === 'ddf-acc-ev-row')
+    assert.equal(nodesIn(evRows[0], 'span')[0].props?.className, 'ddf-acc-ok')
+    assert.equal(flatten(nodesIn(evRows[0], 'div').find(node => node.props?.className === 'ddf-acc-ev-desc')), '继承正确')
+    assert.equal(flatten(nodesIn(evRows[1], 'div').find(node => node.props?.className === 'ddf-acc-ev-desc')), '注解已核对')
+    const evRaw = nodesIn(evPanel, 'details').filter(node => node.props?.className === 'ddf-acc-raw-details')
+    assert.equal(evRaw.length, 2)
+    for (const details of evRaw) assert.ok(!details.props?.open)
+    assert.match(flatten(nodesIn(evRaw[1], 'pre')[0]), /Found 7 matches/)
+  } finally { view.close(); f.close() }
+})
+
+test('an interrupted Maven check retains its logs without claiming execution failed', async () => {
+  const sessionId = 'session-current'
+  const result = { status: 'interrupted', passed: false, exitCode: 0, attempt: 1,
+    summary: '[INFO] Building demo-api 1.0\nBUILD SUCCESS\n恢复时无法核对产物，请重新验证。' }
+  const tasks = [true, false].map(bound => ({ id: bound ? 'bound' : 'legacy',
+    title: bound ? '按标准验收' : '旧版任务', status: 'review', attempts: 1, criteria: ['核对构建'],
+    ...(bound ? { acceptance: [{ criterionId: 'C1', evidence: 'execution', checks: [0] }] } : {}),
+    checks: [{ tool: 'pwsh', result }], outputs: [] }))
+  const f = await sidebarFixture(undefined, { fetchState: async () => ({ ok: true, json: async () => ({
+    ok: true, sessionId, plans: [{ sessionId, status: 'review', tasks }], sessions: [],
+  }) }) })
+  const view = f.mountView(sessionId)
+  try {
+    await view.flush()
+    const rows = view.nodes('tr').map(flatten).filter(text => text.includes('核对构建'))
+    assert.equal(rows.length, 2)
+    for (const row of rows) {
+      assert.match(row, /命令输出.*demo-api.*验证中断/s)
+      assert.doesNotMatch(row, /命令执行通过|命令执行失败/)
+    }
+  } finally { view.close(); f.close() }
+})
+
+test('process panel collapses long build logs, removes duplicate chat receipt wall, and summarizes >3 evidence IDs', async () => {
+  const nodesIn = (node, type) => {
+    const out = []
+    const walk = cur => {
+      if (!cur || typeof cur !== 'object') return
+      if (Array.isArray(cur)) return cur.forEach(walk)
+      if (cur.type === type) out.push(cur)
+      walk(cur.children)
+    }
+    walk(node)
+    return out
+  }
+  const longBuildLog = 'mvn -pl demo-common,demo-api install -DskipTests\n[INFO] Scanning for projects...\n[INFO] Reactor Build Order:\n[INFO] Building demo-common 1.0.0'
+  const manyPaths = Array.from({ length: 12 }, (_, idx) => `demo-workspace/demo-api/src/main/java/org/example/books/BookFile${idx + 1}.java`)
+  const evidenceIds = ['delegation-check-01', 'delegation-check-02', 'delegation-check-03', 'delegation-check-04', 'delegation-check-05']
+  const source = { messageId: 'msg-req', text: '实现图书目录模块' }
+  const body = { ok: true, sessionId: 'session-current', plans: [{
+    sessionId: 'session-current', protocolVersion: 2, source, createdAt: 100, goal: '整理图书目录与借阅数据', status: 'accepted',
+    tasks: [{ id: 'api', title: '后端实体与 Service 接口', status: 'accepted', outputs: manyPaths }],
+    completion: {
+      id: 'receipt-proc', outcome: 'completed', accepted: 1, total: 1, at: Date.now(),
+      deliverables: [{ taskId: 'api', title: '后端实体与 Service 接口', paths: manyPaths }],
+      evidence: evidenceIds, remaining: [],
+    },
+  }], sessions: [{ sessionId: 'session-current', source, latestMessage: { messageId: 'msg-build', text: longBuildLog } }] }
+  const f = await sidebarFixture(undefined, { fetchState: async () => ({ ok: true, json: async () => structuredClone(body) }) })
+  const view = f.mountView('session-current')
+  try {
+    await view.flush()
+    view.nodes('button').find(node => node.props?.['data-acceptance-tab'] === 'process').props.onClick()
+    await view.flush()
+    const processPanel = view.nodes('section').find(node => node.props?.['data-acceptance-panel'] === 'process')
+    const decisionCard = nodesIn(processPanel, 'div').find(node => node.props?.['data-process-card'] === 'decision')
+    const latestDetails = nodesIn(decisionCard, 'details').find(node => node.props?.['data-raw-latest'] === '')
+    assert.ok(latestDetails, 'long maven log should be wrapped in a collapsible disclosure')
+    assert.ok(!latestDetails.props?.open)
+    assert.match(flatten(nodesIn(latestDetails, 'pre')[0]), /\[INFO\] Scanning for projects/)
+    const previewP = nodesIn(decisionCard, 'p').find(node => flatten(node).includes('最新指令'))
+    assert.doesNotMatch(flatten(previewP), /Reactor Build Order/)
+
+    const receiptCardNode = nodesIn(processPanel, 'div').find(node => node.props?.['data-process-card'] === 'receipt')
+    assert.equal(nodesIn(receiptCardNode, 'section').filter(node => node.props?.className === 'ddf-receipt').length, 0, 'legacy chat receipt section must not duplicate 27-path walls')
+    assert.doesNotMatch(flatten(receiptCardNode), /BookFile12\.java/)
+    assert.match(flatten(receiptCardNode), /receipt-proc/)
+    assert.match(flatten(receiptCardNode), /5 条/)
+    const evIdDetails = nodesIn(receiptCardNode, 'details').find(node => node.props?.['data-raw-evidence-ids'] === '')
+    assert.ok(evIdDetails)
+    assert.ok(!evIdDetails.props?.open)
+    assert.match(flatten(nodesIn(evIdDetails, 'pre')[0]), /delegation-check-05/)
+  } finally { view.close(); f.close() }
 })

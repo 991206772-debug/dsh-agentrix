@@ -77,7 +77,7 @@ delegation_control({taskId:'task-a', action:'steer', message:'说明偏离了哪
 
 - 文件与结果必须能读到；仅复述子 Agent 的报告不算核对。
 - Shell 验证以实际退出码为准。转后台后用 `delegation_wait` 等待原作业退出。收到成功结果后继续剩余检查，无需重新构建。
-- 验证全部通过后，为每条 `criteria` 提交一项 finding，含标准编号、主控结论和本次实际证据 `callId`。
+- 验证全部通过后，为每条 `criteria` 提交一项 finding，含 `criterionId`、主控结论和本次验证返回的 `ref`。
 - 只引用当前任务本次执行的当前检查结果；同一步骤重新验证后，旧的 ref 和 callId 都不能用于验收，历史记录仍保留。
 - 默认摘要保留 execution.status 和 concerns。DONE_WITH_CONCERNS 验收必须提供 concernsResolution，说明如何处理疑点。
 - 验证返回 truncated:true 时，摘要不是完整结果。按 readOutput 的提示，用 delegation_status({taskId,detail:'full',checkIndex,offset:0,limit:4000}) 分段读取；offset 是字符位置，按 nextOffset 继续。旧记录 available:summary 表示仅剩摘要，不能当成已读完整原文。
@@ -85,7 +85,7 @@ delegation_control({taskId:'task-a', action:'steer', message:'说明偏离了哪
 ```js
 delegation_review({
   taskId:'task-a', verdict:'accept',
-  findings:[{criterion:0, finding:'逐条说明主控实际核对到的结果', evidence:['填写 delegation_verify 真实返回的 callId']}]
+  findings:[{criterionId:'C1', finding:'逐条说明主控实际核对到的结果', evidence:['填写 delegation_verify 真实返回的 ref']}]
 })
 ```
 

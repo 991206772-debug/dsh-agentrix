@@ -1,10 +1,11 @@
 /** Host policy, native task orchestration, and the panel's HTTP API. */
-import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, stat } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
 import { createOrchestrator, OPTION_RANGES, orchestrationOptions, REVIEWER_MODEL_POLICY, COORDINATION_POLICY_VERSION, validateModelRoute } from './orchestrator.js'
-import { createRuntimeStore } from './runtime-store.js'
+import { atomicReplace, createRuntimeStore } from './runtime-store.js'
+import { reportedExitCode } from './verification.js'
 
 export const inject = ['tools']
 
@@ -66,6 +67,7 @@ const GATED_TOOLS = [
   'apply_patch',
   'multi_edit',
   'notebook_edit',
+  'str_replace_editor',
   'pwsh',
   'bash',
 ]
@@ -101,12 +103,12 @@ function readConfig() {
   const raw = String(process.env.DSH_DELEGATION_FIRST ?? '').trim().toLowerCase()
   if (!raw) return config
   if (raw === 'auto') return config
-  if (raw === 'off' || raw === 'false' || raw === '0') {
+  if (raw === 'off' || raw === 'false') {
     return { ...config, enabled: false, mode: 'off' }
   }
   if (raw === 'strict') return { ...config, mode: 'strict', threshold: 0, requireDelegateFirst: true }
-  const budget = Number(raw)
-  if (Number.isFinite(budget) && budget >= 0) {
+  const budget = normalizeThreshold(raw)
+  if (budget !== undefined) {
     return { ...config, mode: 'fixed', threshold: budget, requireDelegateFirst: false }
   }
   return config
@@ -117,8 +119,7 @@ function readConfig() {
 //
 // `DSH_DELEGATION_FIRST` is the operator's channel — a launcher, a service
 // definition, CI — and the JSON file is the person's channel, i.e. the panel.
-// When the environment variable is set it wins and the file becomes read-only,
-// so an operator who pinned the gate cannot be unpinned by a click.
+// An environment value overrides mode and budget. Model routes and execution limits use the profile file.
 // ---------------------------------------------------------------------------
 
 /** The Harness home that owns profiles and their plugin data. */
@@ -139,7 +140,7 @@ function configFile() {
  *
  * Any non-empty value counts, including one `readConfig()` cannot parse: the
  * value's meaning is `readConfig()`'s problem, while "an operator set it" is
- * already enough for the panel to be read-only.
+ * already enough to lock mode and budget in the panel.
  */
 function envPinned() {
   return String(process.env.DSH_DELEGATION_FIRST ?? '').trim().length > 0
@@ -148,6 +149,7 @@ function envPinned() {
 /** A budget is a whole number of direct calls per turn, 0..20. */
 function normalizeThreshold(value) {
   if (typeof value !== 'number' && typeof value !== 'string') return undefined
+  if (typeof value === 'string' && !value.trim()) return undefined
   const number = Number(value)
   if (!Number.isInteger(number)) return undefined
   if (number < MIN_THRESHOLD || number > MAX_THRESHOLD) return undefined
@@ -190,10 +192,8 @@ async function loadStored(file) {
  */
 async function persistStored(file, stored) {
   await mkdir(path.dirname(file), { recursive: true })
-  const temporary = `${file}.tmp`
-  const body = { version: CONFIG_VERSION, ...stored }
-  await writeFile(temporary, `${JSON.stringify(body, null, 2)}\n`, 'utf8')
-  await rename(temporary, file)
+  const body = { version: CONFIG_VERSION, ...stored, writeId: randomUUID() }
+  await atomicReplace(file, `${JSON.stringify(body, null, 2)}\n`)
 }
 
 /**
@@ -228,16 +228,44 @@ function sendJson(response, status, body) {
   response.end(JSON.stringify(body))
 }
 
-async function readJsonBody(request) {
-  const chunks = []
-  let size = 0
-  for await (const chunk of request) {
-    size += chunk.length
-    if (size > MAX_BODY_BYTES) throw new Error('请求体过大')
-    chunks.push(chunk)
+function acceptsConfigOrigin(request) {
+  const { origin, host, 'sec-fetch-site': site } = request.headers ?? {}
+  if (site && site !== 'same-origin' && site !== 'none') return false
+  if (origin === undefined) return true
+  try {
+    const scheme = request.socket?.encrypted ? 'https:' : 'http:'
+    if (!host) return false
+    const expected = new URL(scheme + '//' + host)
+    if (origin === expected.origin) return true
+    // A TLS-terminating proxy can forward the browser's authority over HTTP.
+    const incoming = new URL(origin)
+    return site === 'same-origin' && scheme === 'http:' && incoming.protocol === 'https:' &&
+      origin === incoming.origin && incoming.host === new URL('https://' + host).host
+  } catch { return false }
+}
+
+async function readJsonBody(request, signal) {
+  const iterator = request.iterator?.({ destroyOnReturn: false }) ?? request[Symbol.asyncIterator]()
+  const timeout = Promise.withResolvers()
+  const abort = () => timeout.reject(signal.reason)
+  signal.addEventListener('abort', abort, { once: true })
+  try {
+    signal.throwIfAborted()
+    const chunks = []
+    let size = 0
+    while (true) {
+      const { done, value } = await Promise.race([iterator.next(), timeout.promise])
+      if (done) break
+      const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value)
+      size += chunk.length
+      if (size > MAX_BODY_BYTES) throw new Error('请求体过大')
+      chunks.push(chunk)
+    }
+    return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : undefined
+  } finally {
+    signal.removeEventListener('abort', abort)
+    iterator.return?.()?.catch(() => {})
   }
-  if (!chunks.length) return undefined
-  return JSON.parse(Buffer.concat(chunks).toString('utf8'))
 }
 
 /**
@@ -255,7 +283,6 @@ function denialMessage(tool, state, config, kind, policy) {
       : `已阻止业务操作 \`${tool}\`：本轮业务操作已执行 ${state.direct} 次，上限 ${budget} 次。`
   return [
     `[DSH Agentrix] ${head}`,
-    state.route ? routingLine(state.route) : '',
     '',
     '请调用 delegation_plan，提供验收标准、decisionReason 和 start:true，一次建立并派发任务。',
     '查看进度用 delegation_status，纠偏/停止用 delegation_control。',
@@ -313,12 +340,13 @@ function evaluate(name, state, config) {
 export function apply(ctx) {
   const runtimeLoadedAt = Date.now()
   const file = configFile()
-  /** An environment value pins the file; the panel then shows it as locked. */
+  /** An environment value locks the gate controls in the panel. */
   const pinned = envPinned()
   const environmentValue = String(process.env.DSH_DELEGATION_FIRST ?? '').trim()
   const environmentConfig = readConfig()
   let fileMetadata = { revision: null, updatedAt: null, exists: false }
   let configWrites = Promise.resolve()
+  let closed = false
 
   /**
    * The live configuration.
@@ -358,16 +386,25 @@ export function apply(ctx) {
   /** sessionId → the counters and the judgement a turn is governed by. */
   const states = new Map()
   const stateSubscribers = new Map(), stateEventTimers = new Map()
+  const eventStreams = new Map()
+  const writeStateEvent = (response, message) => {
+    const close = eventStreams.get(response)
+    if (!close) return
+    try {
+      if (!response.writableEnded && !response.destroyed && response.write(message) !== false) return
+    } catch { /* The client will reconnect or fall back to polling. */ }
+    close(true)
+  }
   // Events invalidate a snapshot; only the state route carries authoritative data.
   const notifyState = id => {
     if (!stateSubscribers.has(id) || stateEventTimers.has(id)) return
     stateEventTimers.set(id, setTimeout(() => {
       stateEventTimers.delete(id)
-      for (const response of stateSubscribers.get(id) ?? []) response.write('data: {}\n\n')
+      for (const response of stateSubscribers.get(id) ?? []) writeStateEvent(response, 'data: {}\n\n')
     }, 25))
   }
   let orchestration
-  const stateOf = (sessionId) => {
+  const stateOf = (sessionId, persist = true) => {
     let state = states.get(sessionId)
     if (!state) {
       const restored = orchestration?.requestContext(sessionId)
@@ -393,7 +430,7 @@ export function apply(ctx) {
         activeCalls: new Map(),
         delegationAvailability: null,
       }
-      states.set(sessionId, state)
+      if (persist) states.set(sessionId, state)
     }
     return state
   }
@@ -599,7 +636,7 @@ export function apply(ctx) {
     if (call && call.turn === state.turn && current.enabled) {
       const execution = ensureExecution(state), now = Date.now()
       const text = (result.content ?? []).filter(block => block.type === 'text').map(block => block.text).join('\n')
-      const failed = Boolean(result.isError || Number(result.value?.exitCode ?? 0) !== 0 || /\[exit code: [1-9]\d*\]/.test(text))
+      const failed = Boolean(result.isError || reportedExitCode(result, text) !== 0)
       execution.lastActivityAt = now
       const active = [...state.activeCalls.values()].findLast(item => item.turn === state.turn)
       execution.activity = active ? { kind: 'tool', tool: active.tool, target: active.target, at: now } : { kind: 'waiting_model', at: now }
@@ -755,6 +792,7 @@ export function apply(ctx) {
     threshold: current.threshold,
     locked: pinned,
     lockedBy: pinned ? 'env' : null,
+    gateLockScope: pinned ? 'policy' : null,
     modes: CONFIG_MODES,
     file,
     revision: fileMetadata.revision,
@@ -771,21 +809,33 @@ export function apply(ctx) {
     const id = new URL(request.url, 'http://localhost').searchParams.get('sessionId')
     if (!id) { response.writeHead(400); response.end(); return }
     await ready
-    if (response.destroyed) return
+    if (response.destroyed || response.writableEnded) return
+    const clients = stateSubscribers.get(id) ?? new Set()
+    if (closed || eventStreams.size >= 128 || clients.size >= 16) { response.writeHead(503); response.end(); return }
     response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive' })
     response.flushHeaders?.()
-    const clients = stateSubscribers.get(id) ?? new Set()
     stateSubscribers.set(id, clients); clients.add(response)
-    const heartbeat = setInterval(() => response.write(': keepalive\n\n'), 15000)
+    const heartbeat = setInterval(() => writeStateEvent(response, ': keepalive\n\n'), 15000)
     heartbeat.unref?.()
-    response.once('close', () => {
+    const onClose = () => cleanup(false)
+    const onError = () => cleanup(true)
+    const cleanup = end => {
+      eventStreams.delete(response)
+      response.removeListener('close', onClose)
+      response.removeListener('error', onError)
       clearInterval(heartbeat); clients.delete(response)
       if (!clients.size) {
         stateSubscribers.delete(id)
         clearTimeout(stateEventTimers.get(id)); stateEventTimers.delete(id)
       }
-    })
-    response.write(': connected\n\n')
+      if (end && !response.writableEnded && !response.destroyed) {
+        try { response.end() } catch { /* The connection is already gone. */ }
+      }
+    }
+    eventStreams.set(response, cleanup)
+    response.once('close', onClose)
+    response.once('error', onError)
+    writeStateEvent(response, ': connected\n\n')
   }
 
   /** A read-only view of the counters, so the gate can be checked without logs. */
@@ -797,7 +847,9 @@ export function apply(ctx) {
     }
     await ready
     const selectedId = new URL(request.url || `${API_BASE}/state`, 'http://localhost').searchParams.get('sessionId')
-    if (selectedId && orchestration.requestContext(selectedId)) stateOf(selectedId)
+    const visibleStates = selectedId === null ? [...states.entries()] :
+      states.has(selectedId) || orchestration.hasRequestContext(selectedId)
+        ? [[selectedId, stateOf(selectedId, Boolean(ctx.get('agents')?.get?.(selectedId)))]] : []
     const body = {
       ok: true,
       sessionId: selectedId,
@@ -810,7 +862,7 @@ export function apply(ctx) {
       // The same three fields the config route serves, so a page that polls
       // only the state route still sees the setting it is editing.
       config: { mode: current.mode, threshold: current.threshold, locked: pinned },
-      plans: orchestration.snapshot().filter(plan => selectedId === null || plan.sessionId === selectedId),
+      plans: orchestration.snapshot(selectedId),
       storageError: orchestration.storageError,
       archiveWarning: orchestration.archiveWarningFor(selectedId),
       limits: orchestrationOptions(current),
@@ -839,7 +891,7 @@ export function apply(ctx) {
           return false
         }
       })(),
-      sessions: [...states.entries()].filter(([id]) => selectedId === null || id === selectedId).map(([id, state]) => ({
+      sessions: visibleStates.map(([id, state]) => ({
         sessionId: id,
         sessionTitle: sessionTitleOf(id),
         source: orchestration.sourceOf(id),
@@ -941,39 +993,16 @@ export function apply(ctx) {
       next.threshold = threshold
     }
 
-    // Switching to a fixed budget must carry the number it is a budget *of*.
-    // Inheriting whatever was saved before would make the panel's own rule
-    // ("required in fixed mode") disagree with the Host's.
-    if (next.mode === 'fixed' && (body.threshold === undefined || body.threshold === null)) {
+    if (!pinned && next.mode === 'fixed' && current.mode !== 'fixed' && (body.threshold === undefined || body.threshold === null)) {
       return { error: '固定预算模式下必须带 threshold（0~20 的整数）' }
     }
     return { stored: next }
   }
 
-  /**
-   * `POST /dsh-delegation-first/api/config` — save the setting.
-   *
-   * Order of the checks is deliberate: a locked deployment answers 409 before
-   * it looks at the body, because "you cannot change this" is the useful
-   * answer, not "your number was odd".
-   */
-  const writeConfigRoute = async (request, response) => {
+  const writeConfigRoute = async (body, response) => {
     await ready
-    if (pinned) {
-      sendJson(response, 409, {
-        // `ok: false` last: the payload carries `ok: true` for the panel's own
-        // success path, and a rejected save must not read as a saved one.
-        ...configPayload(),
-        ok: false,
-        error: '配置由环境变量 DSH_DELEGATION_FIRST 锁定，面板不能修改；请改环境变量后重启 Harness。',
-      })
-      return
-    }
-    let body
-    try {
-      body = await readJsonBody(request)
-    } catch (error) {
-      sendJson(response, 400, { ok: false, error: `请求体无法解析：${error?.message ?? error}` })
+    if (pinned && (body?.mode !== undefined || body?.threshold !== undefined)) {
+      sendJson(response, 409, { ...configPayload(), ok: false, error: '模式与预算由环境变量 DSH_DELEGATION_FIRST 锁定。' })
       return
     }
     const checkRevision = async () => {
@@ -986,6 +1015,7 @@ export function apply(ctx) {
       return true
     }
     if (!await checkRevision()) return
+    const revision = fileMetadata.revision
     const verdict = validateSave(body)
     if (verdict.error) {
       sendJson(response, 400, { ok: false, error: verdict.error })
@@ -1002,17 +1032,27 @@ export function apply(ctx) {
         return
       }
     }
-    if (!await checkRevision()) return
-    try {
-      await persistStored(file, verdict.stored)
-    } catch (error) {
-      // The old setting is still live and still on disk: a failed write is
-      // reported, not applied.
-      sendJson(response, 500, { ok: false, error: `配置写入失败（${file}）：${error?.message ?? error}` })
-      return
-    }
-    await refreshConfiguration()
-    sendJson(response, 200, configPayload())
+    const writing = configWrites.then(async () => {
+      if (response.destroyed || response.writableEnded) return
+      if (closed) { sendJson(response, 503, { ok: false, error: '插件已停止' }); return }
+      if (!await checkRevision()) return
+      if (fileMetadata.revision !== revision) {
+        sendJson(response, 409, { ...configPayload(), ok: false, code: 'CONFIG_CONFLICT', error: '配置已更新，请读取最新配置后重试。' })
+        return
+      }
+      try {
+        const stored = pinned ? { ...await loadStored(file), ...orchestrationOptions(verdict.stored) } : verdict.stored
+        await persistStored(file, stored)
+      } catch (error) {
+        sendJson(response, 500, { ok: false, error: `配置写入失败（${file}）：${error?.message ?? error}` })
+        return
+      }
+      try { await refreshConfiguration() }
+      catch (error) { sendJson(response, 503, { ok: false, error: `配置已写入，重新读取失败：${error.message}` }); return }
+      sendJson(response, 200, configPayload())
+    })
+    configWrites = writing.catch(() => {})
+    return writing
   }
 
   /**
@@ -1024,13 +1064,25 @@ export function apply(ctx) {
    * inside one handler is the only shape this service supports — and it is what
    * every other route in this profile does.
    */
-  const configRoute = (request, response) => {
+  const configRoute = async (request, response) => {
     const method = String(request?.method ?? 'GET').toUpperCase()
     if (method === 'GET') return readConfigRoute(request, response)
     if (method === 'POST') {
-      const writing = configWrites.then(() => writeConfigRoute(request, response))
-      configWrites = writing.catch(() => {})
-      return writing
+      if (!acceptsConfigOrigin(request)) { sendJson(response, 403, { ok: false, error: '配置保存只接受同源请求' }); return }
+      if (!/^application\/json(?:\s*;|$)/i.test(request.headers?.['content-type'] ?? '')) {
+        sendJson(response, 415, { ok: false, error: '配置保存需要 application/json' }); return
+      }
+      let body
+      try { body = await readJsonBody(request, AbortSignal.timeout(5000)) }
+      catch (error) {
+        if (!response.destroyed && !response.writableEnded) sendJson(response, error.name === 'TimeoutError' ? 408 : 400, { ok: false, error: `请求体无法解析：${error.message}` })
+        return
+      }
+      try { return await writeConfigRoute(body, response) }
+      catch (error) {
+        if (!response.headersSent && !response.destroyed && !response.writableEnded) sendJson(response, 500, { ok: false, error: `配置保存失败：${error.message}` })
+        return
+      }
     }
     response.writeHead(405, { allow: 'GET, POST' })
     response.end()
@@ -1051,8 +1103,8 @@ export function apply(ctx) {
       if (kind === 'delivery') {
         const seq = query.get('seq')
         if (seq === null || !/^\d+$/.test(seq)) { sendJson(response, 400, { ok: false, error: '交付查询需要非负消息序号 seq' }); return }
-        const delivery = await orchestration.readDelivery(query.get('sessionId'), Number(seq))
-        sendJson(response, 200, { ok: true, delivery }); return
+        const deliveries = await orchestration.readDeliveries(query.get('sessionId'), Number(seq))
+        sendJson(response, 200, { ok: true, deliveries, delivery: deliveries.at(-1) ?? null }); return
       }
       const id = query.get('id')
       const archive = await orchestration.readArchive(id)
@@ -1293,6 +1345,7 @@ export function apply(ctx) {
   })
 
   ctx.effect(() => () => {
+    closed = true
     for (const dispose of [
       disposeGuard,
       offEvent,
@@ -1329,7 +1382,7 @@ export function apply(ctx) {
     sectionDisposers.clear()
     for (const timer of stateEventTimers.values()) clearTimeout(timer)
     stateEventTimers.clear()
-    for (const clients of stateSubscribers.values()) for (const response of clients) response.end()
+    for (const cleanup of eventStreams.values()) cleanup(true)
     stateSubscribers.clear()
     states.clear()
     return orchestration.dispose()

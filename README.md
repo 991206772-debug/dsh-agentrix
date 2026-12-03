@@ -2,7 +2,7 @@
 
 多 Agent 编排与验收。
 
-1.8.6 支持主控在验收后继续下一阶段或向用户总结。插件会在交付前再次核对文件，文件变化后沿用原卡重验。同一回合继续下一阶段时，各阶段交付分别保存在原验收记录中。
+1.8.7 将任务核对、交付文件、验收依据和协作过程放在独立页签。交付文件按目录分组，原始日志可单独展开。多阶段计划仍可在验收后继续，各阶段交付保存在自己的验收记录里。
 
 插件会跟踪转入后台的验收命令，实际退出后把结果回填原任务卡。重载后会核对原作业与产物。桌面端点一次确认即可取消当前计划，并停止已登记的后台作业。
 
@@ -54,7 +54,7 @@ dsh plugin --profile <Profile名称> add <GitHub仓库地址或tgz文件路径>
 
 多 Agent 详情按任务使用手风琴展示：收起时可见任务名、状态和当前角色的模型；展开后查看同一任务的执行者、独立审查、当前活动、报告摘要、异常和验收情况。状态条分别显示总任务数、执行数和等待数；有依赖的任务标为“等待前置任务”。默认展开第一项，也可同时展开多项；自动刷新或阶段变化保留当前展开选择。主控判断折叠放在任务清单后方。
 
-“任务验收”页是当前会话的只读验收档案，只展示当前需求，不提供输入框、签收或控制操作。页头给出需求标题、状态徽标、会话与回执元信息，以及回到聊天、查看协作过程、整理与导出等入口；首屏结论卡按状态回答“做完了吗、凭什么、交付在哪”，已完成和部分完成时额外提供“复制结论”。下方四个折叠分别承载任务与证据、主控判断与执行安排、验收回执详情和运行诊断；任务卡按“验收标准 → 实际验证 → 结论”以手风琴展开，默认只展开第一项，轮询刷新不重置用户开合。协作动态置底、默认收起（直接执行态展开），保留成员筛选和“查看更多”。整页共用同一条内容列与一条纵向滚动条；直接执行、尚无需求记录等状态也有各自的结论卡，不再显示“当前没有托管子代理计划”的缺省说明。补充需求仍在 DSH 原对话进行。
+“任务验收”页展示当前需求的结论和证据。结论卡可跳到相关页签，任务按验收标准列出实际验证和结论。交付文件支持筛选和复制路径，验收依据可展开原始日志并复制证据 ID。“过程与回执”页签保留协作动态和成员筛选。已完成和部分完成的计划可复制结论，补充需求仍在 DSH 原对话进行。
 
 每项任务分别展示计划交付文件、执行报告和独立审查报告的位置。聊天中的任务手风琴可直接查看；验收页的结论卡、任务卡与成员视图可复制路径或结论，并区分计划交付、已提交报告和主控已验收。
 
@@ -133,7 +133,7 @@ npm pack --dry-run
 - `tests/native-lifecycle.mjs`：真实 AgentLoop、ToolRuntime 和 SubagentRuntime，外部模型使用脚本化适配器。默认回放主控续办，`--final-delivery` 回放直出正文，`--handoff-next-plan` 回放同一回合两阶段交付。
 - `tests/native-reliability.mjs`：上述原生运行时的直接执行、跨需求失败隔离和验收保存失败恢复回放，分别使用 `direct`、`separate-error`、`acceptance-save` 参数。
 - `tests/native-reliability.mjs cancel-cleanup` 核对两个原生子代理收到取消，且没有替代启动。宿主支持按子代理清理时，还会注入释放故障并验证补清理。
-- `tests/native-reliability.mjs` 的 `background-shell`、`background-nonzero`、`background-cancel`、`background-reload` 分别核对转后台成功、非零退出、取消和插件重载。`background-maven` 使用 `DSH_ACCEPTANCE_PROJECT` 指定 aicode 的隔离副本，沿用工程命令并核对 WAR 指纹。
+- `tests/native-reliability.mjs` 的 `background-shell`、`background-nonzero`、`background-cancel`、`background-reload` 分别核对转后台成功、非零退出、取消和插件重载。运行 `background-maven` 时，`DSH_ACCEPTANCE_PROJECT` 指向工程的隔离副本，`DSH_ACCEPTANCE_ARTIFACT` 指定要核对指纹的产物路径（绝对路径或相对于该副本的路径）。脚本沿用工程的构建命令。
 - `tests/native-reliability.mjs delivery-persistence`：原生交付记录实际写入 JSONL，关闭后从同一目录恢复，核对交付仅保存一次且不新增模型请求。
 - `tests/native-reliability.mjs project-directory`：父会话位于上层目录时，在指定子工程派单，使用安装版原生 PowerShell 实际读取产物，核对保护、验证和最终交付路径一致，执行者不显示被禁止的普通消息入口。
 - `tests/package-upgrade.mjs <基线提交>`：临时目录内安装基线 tgz、升级当前 tgz、回退基线，校验全部安装文件并对实际安装包运行原生回放；需设置 `DSH_EXECUTABLE` 和 `DSH_MODULE_ROOT`。此项不操作真实 Profile，也不代替真实服务商验证。

@@ -96,6 +96,7 @@ async function request(endpoint, body) {
   let value
   const route = '/dsh-delegation-first/api/' + endpoint
   await routes.get(route)({ method: body ? 'POST' : 'GET', url: route + '?sessionId=root',
+    headers: { 'content-type': 'application/json' },
     async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify(body)) } },
   { writeHead(code) { assert.equal(code, 200, 'Isolated API ' + endpoint) }, end(text) { value = JSON.parse(text) } })
   return value
@@ -188,7 +189,7 @@ ctx.plugin(await native('dsh-tool-skill'))
   })
   const allowedCommands = new Set()
   for (const directory of new Set([workspace, project])) {
-    const literalDirectory = "'" + directory.replaceAll("'", "''") + "'"
+    const literalDirectory = `([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${Buffer.from(await realpath(directory)).toString('base64')}')))`
     allowedCommands.add(`Microsoft.PowerShell.Management\\Get-ChildItem -LiteralPath ${literalDirectory} -Force | Microsoft.PowerShell.Utility\\Select-Object -First 200 Name,Mode,Length`)
     allowedCommands.add(`& (Microsoft.PowerShell.Core\\Get-Command git -CommandType Application | Microsoft.PowerShell.Utility\\Select-Object -First 1).Source --no-optional-locks -c core.fsmonitor=false --no-pager -C ${literalDirectory} status --short --branch --untracked-files=normal | Microsoft.PowerShell.Utility\\Select-Object -First 200`)
   }

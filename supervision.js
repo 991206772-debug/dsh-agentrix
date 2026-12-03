@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { reportedExitCode } from './verification.js'
 
 // Observed execution facts only. The coordinator decides whether the work is correct.
 export const SUPERVISION_LIMIT = 2
@@ -36,7 +37,7 @@ export function observeUsage(task, event, now) {
   if (!state || !usage || event.seq !== undefined && event.seq === state.lastUsageSeq) return null
   if (event.seq !== undefined) state.lastUsageSeq = event.seq
   const tokens = value => Number.isFinite(value) && value > 0 ? value : 0
-  const input = tokens(usage.inputTokens) + tokens(usage.cacheReadTokens)
+  const input = tokens(usage.inputTokens) + tokens(usage.cacheReadTokens) + tokens(usage.cacheWriteTokens)
   state.metrics.inputTokens += input
   state.metrics.outputTokens += tokens(usage.outputTokens)
   state.metrics.contextTokens = input
@@ -59,16 +60,16 @@ export function observeRequest(task, now) {
 export function observeTool(task, exec, result, now) {
   const state = task.supervision
   if (!state || exec.name.startsWith('delegation_')) return null
-  const index = state.evidenceIndex ??= Object.fromEntries((state.evidence ?? []).map(item => [item.callId, item]))
+  const index = state.evidenceIndex ??= Object.fromEntries((state.evidence ?? []).map(item => [item.callId, { failed: item.failed }]))
   if (typeof exec.callId === 'string' && Object.hasOwn(index, exec.callId)) return null
   const text = (result.content ?? []).filter(block => block.type === 'text').map(block => block.text).join('\n')
-  const exitCode = result.value?.exitCode ?? Number(text.match(/\[exit code: (\d+)\]/)?.[1] ?? 0)
+  const exitCode = reportedExitCode(result, text)
   const failed = Boolean(result.isError || exitCode !== 0)
   state.lastActivityAt = now
   state.activity = { kind: 'waiting_model', at: now, tool: exec.name }
   const evidence = { callId: exec.callId, tool: exec.name, at: now, failed }
   if (typeof exec.callId === 'string') {
-    Object.defineProperty(index, exec.callId, { value: evidence, enumerable: true, configurable: true, writable: true })
+    Object.defineProperty(index, exec.callId, { value: { failed }, enumerable: true, configurable: true, writable: true })
     state.evidence = [...state.evidence, evidence].slice(-16)
   }
   if (!failed) {

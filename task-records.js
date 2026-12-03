@@ -1,8 +1,9 @@
-import { appendFile, mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, readdir } from 'node:fs/promises'
 import path from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
 import { completionText, incompleteReason, deliveryText } from './completion.js'
 import { requirementCoverage } from './requirements.js'
+import { atomicReplace as replace } from './runtime-store.js'
 
 const RECORD_ID = /^\d{4}-\d{2}-\d{2}T[\d-]+Z-[a-f0-9-]{36}$/
 const labels = { queued: '待派单', starting: '正在派单', running: '执行中', review: '待评审',
@@ -11,11 +12,6 @@ const time = value => value ? new Date(value).toISOString() : '—'
 const list = values => values?.length ? values.map(value => '- ' + value).join('\n') : '- 无'
 const json = value => '~~~json\n' + JSON.stringify(value, null, 2) + '\n~~~'
 const invalid = message => Object.assign(new Error(message), { statusCode: 400 })
-async function replace(file, content) {
-  await writeFile(file + '.tmp', content, 'utf8')
-  await rename(file + '.tmp', file)
-}
-
 export function taskSummary(plan) {
   const remaining = plan.tasks.filter(task => task.status !== 'accepted')
   const lines = ['# 任务档案', '', plan.goal, '',
@@ -156,7 +152,7 @@ export function taskSummary(plan) {
         : result ? '- 结果：' + (label[result.status] ?? (result.passed ? '通过' : '失败或结果不明确')) +
         '；证据：' + result.callId + (result.ref ? '；引用编号：' + result.ref : '') + (result.exitCode !== undefined ? '；退出码：' + result.exitCode : '') : '- 结果：尚未验证')
       if (result) lines.push('', result.summary || '（无文本输出）')
-      if (result?.truncated) lines.push('- 上方仅为截断摘要；完整验证输出：' + result.outputPath)
+      if (result?.outputPath) lines.push('- 上方仅为截断摘要；完整验证输出：' + result.outputPath)
     }
     lines.push('', '### 主 Agent 验收结论', '', task.review
       ? list(task.review.findings.map(finding => task.criteria[finding.criterion] + '：' +
@@ -176,6 +172,21 @@ export function createTaskRecords(file) {
     if (typeof sessionId !== 'string' || !sessionId.trim() || sessionId.length > 256 || !Number.isSafeInteger(seq) || seq < 0) throw invalid('交付查询需要有效会话和非负消息序号')
     return path.join(deliveries, createHash('sha256').update(sessionId).digest('hex') + '-' + seq + '.json')
   }
+  const deliveriesOf = plan => [...(plan.deliveryHistory ?? []), ...(plan.delivery ? [plan.delivery] : [])]
+  async function referencesFor(file) {
+    try {
+      const value = JSON.parse(await readFile(file, 'utf8'))
+      return Array.isArray(value) ? value : [value]
+    } catch (error) { if (error.code === 'ENOENT') return []; throw error }
+  }
+  async function indexDelivery(plan, delivery) {
+    if (!Number.isSafeInteger(delivery.anchorSeq)) return
+    const target = deliveryKey(plan.sessionId, delivery.anchorSeq)
+    await mkdir(deliveries, { recursive: true })
+    const references = await referencesFor(target)
+    if (references.some(item => item?.archiveId === plan.archive.id && item.receiptId === delivery.receiptId)) return
+    await replace(target, JSON.stringify([...references, { archiveId: plan.archive.id, receiptId: delivery.receiptId }]))
+  }
   function attach(plan) {
     const id = plan.archive?.id
     if (id !== undefined && !RECORD_ID.test(id)) throw invalid('任务档案编号无效')
@@ -185,7 +196,7 @@ export function createTaskRecords(file) {
     plan.archive = { id: recordId, directory, summaryPath: path.join(directory, 'task.md'), storage }
     return plan.archive
   }
-  async function write(plan, events) {
+  async function write(plan, events, replay = false) {
     const archive = attach(plan)
     await mkdir(archive.directory, { recursive: true })
     await mkdir(index, { recursive: true })
@@ -194,18 +205,22 @@ export function createTaskRecords(file) {
       await mkdir(path.dirname(target), { recursive: true })
       await replace(target, task.report)
     }
-    if (events.length) await appendFile(path.join(archive.directory, 'events.jsonl'),
-      events.map(event => JSON.stringify(event)).join('\n') + '\n', 'utf8')
     await replace(path.join(archive.directory, 'task.json'), JSON.stringify(plan, null, 2) + '\n')
     await replace(archive.summaryPath, taskSummary(plan))
     const descriptor = { ...archive, goal: plan.goal.slice(0, 240), status: plan.status,
       createdAt: plan.createdAt, updatedAt: plan.updatedAt, cwd: plan.cwd,
       accepted: plan.tasks.filter(task => task.status === 'accepted').length, total: plan.tasks.length }
     await replace(path.join(index, archive.id + '.json'), JSON.stringify(descriptor))
-    if (Number.isSafeInteger(plan.delivery?.anchorSeq)) {
-      await mkdir(deliveries, { recursive: true })
-      await replace(deliveryKey(plan.sessionId, plan.delivery.anchorSeq), JSON.stringify({ archiveId: archive.id, receiptId: plan.delivery.receiptId }))
-    }
+    for (const delivery of deliveriesOf(plan)) await indexDelivery(plan, delivery)
+    if (!events.length) return
+    const log = path.join(archive.directory, 'events.jsonl')
+    if (!replay) { await appendFile(log, events.map(event => JSON.stringify(event)).join('\n') + '\n', 'utf8'); return }
+    const previous = await readFile(log, 'utf8').catch(error => { if (error.code === 'ENOENT') return ''; throw error })
+    const ids = new Set(previous.split('\n').flatMap(line => {
+      try { return [JSON.parse(line)?.id] } catch { return [] }
+    }))
+    const missing = events.filter(event => !ids.has(event.id))
+    if (missing.length) await replace(log, [previous.trimEnd(), ...missing.map(event => JSON.stringify(event))].filter(Boolean).join('\n') + '\n')
   }
   async function history(before) {
     if (before !== undefined && !RECORD_ID.test(before)) throw invalid('历史任务游标无效')
@@ -215,7 +230,10 @@ export function createTaskRecords(file) {
     const ids = entries.filter(entry => entry.isFile() && entry.name.endsWith('.json'))
       .map(entry => entry.name.slice(0, -5)).filter(id => RECORD_ID.test(id) && (!before || id < before)).sort().reverse()
     const page = ids.slice(0, 20)
-    const items = await Promise.all(page.map(id => readDescriptor(id)))
+    const items = (await Promise.all(page.map(id => readDescriptor(id).catch(error => {
+      if (error.code === 'ENOENT' || error instanceof SyntaxError) return null
+      throw error
+    })))).filter(Boolean)
     return { items, next: ids.length > page.length ? page.at(-1) : null }
   }
   async function readDescriptor(id) {
@@ -229,13 +247,30 @@ export function createTaskRecords(file) {
     ])
     return { plan: JSON.parse(state), markdown }
   }
-  async function readDelivery(sessionId, seq) {
-    let reference
-    try { reference = JSON.parse(await readFile(deliveryKey(sessionId, seq), 'utf8')) }
-    catch (error) { if (error.code === 'ENOENT') return null; throw error }
-    const descriptor = await readDescriptor(reference.archiveId)
-    const plan = JSON.parse(await readFile(path.join(descriptor.directory, 'task.json'), 'utf8'))
-    return plan.sessionId === sessionId && plan.delivery?.anchorSeq === seq && plan.delivery.receiptId === reference.receiptId ? plan.delivery : null
+  async function readDeliveries(sessionId, seq) {
+    const references = await referencesFor(deliveryKey(sessionId, seq))
+    const found = await Promise.all(references.map(async reference => {
+      if (!RECORD_ID.test(reference?.archiveId ?? '')) return null
+      try {
+        const descriptor = await readDescriptor(reference.archiveId)
+        const plan = JSON.parse(await readFile(path.join(descriptor.directory, 'task.json'), 'utf8'))
+        return plan.sessionId === sessionId ? deliveriesOf(plan).find(item => item.anchorSeq === seq && item.receiptId === reference.receiptId) : null
+      } catch (error) {
+        if (error.code === 'ENOENT' || error instanceof SyntaxError) return null
+        throw error
+      }
+    }))
+    return found.filter(Boolean)
+  }
+  async function reanchor(sessionId, archiveId, receiptId, seq) {
+    const descriptor = await readDescriptor(archiveId)
+    const target = path.join(descriptor.directory, 'task.json')
+    const plan = JSON.parse(await readFile(target, 'utf8'))
+    const delivery = deliveriesOf(plan).find(item => item.receiptId === receiptId)
+    if (plan.sessionId !== sessionId || delivery?.status !== 'delivered') return
+    delivery.anchorSeq = seq
+    await indexDelivery(plan, delivery)
+    await replace(target, JSON.stringify(plan, null, 2) + '\n')
   }
   function reportPath(plan, task) {
     return path.join(attach(plan).directory, 'reports', task.id,
@@ -257,5 +292,5 @@ export function createTaskRecords(file) {
     if (path.resolve(evidence.outputPath) !== path.resolve(expected)) throw invalid('完整验证输出路径与证据不匹配')
     return readFile(expected, 'utf8')
   }
-  return { attach, write, history, read, readDelivery, reportPath, writeVerification, readVerification }
+  return { attach, write, history, read, readDeliveries, reanchor, reportPath, writeVerification, readVerification }
 }
