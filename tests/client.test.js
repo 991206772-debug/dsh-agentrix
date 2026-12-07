@@ -3751,6 +3751,7 @@ test('process panel collapses long build logs, removes duplicate chat receipt wa
     const walk = cur => {
       if (!cur || typeof cur !== 'object') return
       if (Array.isArray(cur)) return cur.forEach(walk)
+      if (typeof cur.type === 'function') return walk(cur.type(cur.props))
       if (cur.type === type) out.push(cur)
       walk(cur.children)
     }
@@ -3796,3 +3797,63 @@ test('process panel collapses long build logs, removes duplicate chat receipt wa
     assert.match(flatten(nodesIn(evIdDetails, 'pre')[0]), /delegation-check-05/)
   } finally { view.close(); f.close() }
 })
+
+test('process panel flattens BoardDecision, removes duplicated decision rows and association text, and binds cumulative denied count', async () => {
+  const nodesIn = (node, type) => {
+    const out = []
+    const walk = cur => {
+      if (!cur || typeof cur !== 'object') return
+      if (Array.isArray(cur)) return cur.forEach(walk)
+      if (typeof cur.type === 'function') return walk(cur.type(cur.props))
+      if (cur.type === type) out.push(cur)
+      walk(cur.children)
+    }
+    walk(node)
+    return out
+  }
+  const request = { messageId: 'req-semantic', text: '直接整理接口清单' }
+  const session = {
+    sessionId: 'session-current',
+    requestBindingVersion: 2,
+    source: request,
+    messageResolution: { relation: 'new' },
+    decisionCurrent: true,
+    decision: { mode: 'direct', reason: '任务目标单一且路径明确，主控直接完成。', requestId: request.messageId, at: 100 },
+    turnStats: { direct: 2, delegated: 0, denied: 0 },
+    sessionStats: { denied: 3 },
+  }
+  const f = await sidebarFixture(undefined, { fetchState: async () => ({ ok: true, json: async () => ({
+    ok: true, sessionId: 'session-current', plans: [], sessions: [session],
+  }) }) })
+  const view = f.mountView('session-current')
+  try {
+    await view.flush()
+    const processPanel = view.nodes('section').find(node => node.props?.['data-acceptance-panel'] === 'process')
+    const decisionCard = nodesIn(processPanel, 'div').find(node => node.props?.['data-process-card'] === 'decision')
+    const kvKeys = nodesIn(decisionCard, 'div')
+      .filter(node => node.props?.className === 'ddf-acc-kv')
+      .map(node => flatten(nodesIn(node, 'span').find(span => span.props?.className === 'k')))
+    assert.deepEqual(kvKeys, ['执行模型', '审查方式', '启动尝试'])
+
+    const boardDecision = nodesIn(decisionCard, 'section').find(node => node.props?.className === 'ddf-board-decision')
+    assert.ok(boardDecision)
+    const boardText = flatten(boardDecision)
+    assert.equal(boardText.match(/消息与需求的关联/g)?.length ?? 0, 1, 'association heading must not repeat inside BoardDecision')
+    assert.equal(boardText.match(/新需求/g)?.length ?? 0, 1, 'association value must not repeat inside BoardDecision')
+    assert.equal(boardText.match(/主控决定/g)?.length ?? 0, 1, 'decision heading must not repeat inside BoardDecision')
+    assert.equal(nodesIn(boardDecision, 'div').filter(node => node.props?.className === 'ddf-association').length, 0)
+
+    const counters = nodesIn(boardDecision, 'div').filter(node => node.props?.className === 'ddf-board-decision-count')
+    assert.equal(counters.length, 3)
+    const deniedText = flatten(counters[2])
+    assert.match(deniedText, /本轮拦截.*0.*本次载入后累计 3 次/)
+
+    const styles = view.nodes('style').map(node => node.children.flat(Infinity).join('')).join('\n')
+    assert.match(styles, /\.ddf-acc-kv-grid\s*\{[^}]*align-items:start/)
+    assert.match(styles, /\.ddf-board-decision-main\s*\{[^}]*flex-direction:column/)
+    assert.match(styles, /\.ddf-board-decision-routes\s*\{[^}]*flex-direction:column/)
+    assert.doesNotMatch(styles, /\.ddf-board-decision-level\s+strong\s*\{[^}]*font-size:27px/)
+    assert.doesNotMatch(styles, /\.ddf-decision-reason>summary\s*\{[^}]*56px/)
+  } finally { view.close(); f.close() }
+})
+

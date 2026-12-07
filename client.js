@@ -1295,11 +1295,11 @@ window.__ModuleLoader__.load({
 .ddf-pending-messages li { padding:0 0 8px 4px; }
 .ddf-pending-messages li+li { border-top:1px solid var(--dsw-alias-border-l1,#e5e6eb); padding-top:8px; }
 .ddf-decision-reason { margin:6px 0 0; color:inherit; font-size:13px; }
-.ddf-decision-reason>summary { display:grid; grid-template-columns:56px minmax(0,1fr); column-gap:8px; list-style:none; }
+.ddf-decision-reason>summary { display:flex; flex-wrap:wrap; align-items:baseline; gap:.25rem .5rem; list-style:none; }
 .ddf-decision-reason>summary::-webkit-details-marker { display:none; }
-.ddf-reason-label { color:var(--dsw-alias-label-secondary,#646a73); font-size:12px; }
-.ddf-reason-preview { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
-.ddf-reason-toggle { grid-column:2; color:var(--dsw-alias-label-secondary,#646a73); font-size:12px; }
+.ddf-reason-label { order:1; flex:none; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); font-size:12px; }
+.ddf-reason-preview { order:2; flex:1 1 100%; min-width:0; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; overflow-wrap:anywhere; }
+.ddf-reason-toggle { order:1; margin-left:auto; flex:none; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); font-size:12px; }
 .ddf-reason-expanded,.ddf-decision-reason[open] .ddf-reason-collapsed,.ddf-decision-reason[open] .ddf-reason-preview { display:none; }
 .ddf-decision-reason[open] .ddf-reason-expanded { display:inline; }
 `
@@ -1665,9 +1665,11 @@ window.__ModuleLoader__.load({
 .ddf-acc-ev-id { flex:none; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:.75rem; padding:.1875rem .5rem; border-radius:.375rem; border:1px solid var(--ddf-focus-line); background:var(--ddf-focus-canvas); color:var(--ddf-focus-muted); cursor:pointer; max-inline-size:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .ddf-acc-ev-id:hover { background:var(--ddf-focus-elevated); color:var(--ddf-focus-ink); }
 /* 过程与回执双栏卡 */
-.ddf-acc-kv-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.75rem; }
+.ddf-acc-kv-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.75rem; align-items:start; }
 .ddf-acc-kv-box { min-width:0; overflow-wrap:anywhere; background:var(--ddf-focus-surface,var(--dsw-alias-bg-layer-1,#fff)); border:1px solid var(--ddf-focus-line,var(--dsw-alias-border-l1,#e5e6eb)); border-radius:.625rem; padding:.875rem 1rem; }
 .ddf-acc-kv-box h3 { margin:0 0 .5rem; font-size:.8125rem; font-weight:600; color:var(--ddf-focus-ink); }
+.ddf-acc-decision-meta { margin-top:.625rem; padding-top:.5rem; border-top:1px solid var(--ddf-focus-hairline,var(--ddf-focus-line,#eef0f3)); }
+.ddf-acc-kv-box .ddf-board-diagnostics { margin-top:.625rem; padding:.625rem .75rem; border-color:var(--ddf-focus-hairline,var(--ddf-focus-line,#e5e6eb)); background:var(--ddf-focus-canvas,var(--dsw-alias-bg-layer-2,#f5f6f7)); }
 .ddf-acc-feed-card { margin-top:.75rem; background:var(--ddf-focus-surface,var(--dsw-alias-bg-layer-1,#fff)); border:1px solid var(--ddf-focus-line,var(--dsw-alias-border-l1,#e5e6eb)); border-radius:.625rem; overflow:hidden; }
 .ddf-acc-feed-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.5rem; padding:.75rem 1rem; border-bottom:1px solid var(--ddf-focus-hairline,var(--ddf-focus-line,#eef0f3)); font-size:.8125rem; color:var(--ddf-focus-muted); }
 .ddf-acc-muted { margin:.5rem 0 0; padding:.625rem .75rem; border-radius:.5rem; background:var(--ddf-focus-canvas,#fafbfc); font-size:.8125rem; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); }
@@ -1683,6 +1685,7 @@ window.__ModuleLoader__.load({
 .ddf-acc-body .ddf-focus-messages { max-width:none; padding:1rem; }
 .ddf-acc-body .ddf-board-hero { display:block; margin:0 0 .625rem; padding:0; border:0; background:transparent; }
 .ddf-acc-body .ddf-board-hero .ddf-board-goal { font-size:.8125rem; font-weight:500; }
+.ddf-acc-body .ddf-board-hero .ddf-board-status { margin-top:.375rem; }
 .ddf-acc-tools-row { display:flex; flex-wrap:wrap; align-items:center; gap:.5rem; margin-top:.75rem; }
 .ddf-acc-raw-details { margin-top:.375rem; }
 .ddf-acc-raw-details > summary { cursor:pointer; font-size:.75rem; color:var(--ddf-focus-accent,var(--dsw-alias-brand-primary,#1677ff)); user-select:none; }
@@ -2521,8 +2524,8 @@ window.__ModuleLoader__.load({
         result.updatedAt ? ' · ' + fill(t('sync.updated'), { time: new Date(result.updatedAt).toLocaleTimeString() }) : '')
     }
 
-    function DecisionDetails({ t, decision, current = true, preparing = false, historical = false, label, resolution, pending = [] }) {
-      if (!decision) return h('div', { className: 'ddf-decision' }, h('p', { className: 'ddf-chat-live-meta' }, t(preparing ? 'decision.pending' : 'decision.unrecorded')), h(AssociationDetails, { t, resolution, pending }))
+    function DecisionDetails({ t, decision, current = true, preparing = false, historical = false, label, resolution, pending = [], showAssociation = true, omitChoicePrefix = false }) {
+      if (!decision) return h('div', { className: 'ddf-decision' }, h('p', { className: 'ddf-chat-live-meta' }, t(preparing ? 'decision.pending' : 'decision.unrecorded')), showAssociation ? h(AssociationDetails, { t, resolution, pending }) : null)
       const continued = ['continue', 'question'].includes(resolution?.relation) && resolution.reason && resolution.at > (decision.at ?? 0)
       const previous = !current || historical || continued
       const record = h('div', null,
@@ -2536,9 +2539,9 @@ window.__ModuleLoader__.load({
           current && !historical ? h('p', { className: 'ddf-decision-choice' }, t('decision.continued') + '：', h(ExecutionMode, { t, mode: decision.mode })) : null,
           h(DecisionReason, { t, reason: resolution.reason, label: current && !historical ? 'decision.explanation' : 'decision.latestSaved' })) : null,
         previous ? null : h('div', null,
-          h('p', { className: 'ddf-decision-choice' }, t(label || 'decision.title') + '：', h(ExecutionMode, { t, mode: decision.mode })),
+          h('p', { className: 'ddf-decision-choice' }, omitChoicePrefix && !label ? null : t(label || 'decision.title') + '：', h(ExecutionMode, { t, mode: decision.mode })),
           h(DecisionReason, { t, reason: decision.reason })),
-        h(AssociationDetails, { t, resolution: pending.length ? null : resolution, pending }),
+        showAssociation ? h(AssociationDetails, { t, resolution: pending.length ? null : resolution, pending }) : null,
         previous ? h('details', { className: 'ddf-decision-fold', 'data-decision-history': 'previous' }, h('summary', null, t(label || 'decision.previous')), record) : null)
     }
 
@@ -3225,28 +3228,34 @@ window.__ModuleLoader__.load({
 .ddf-board-load-issue details { margin-top:12px; }
 .ddf-board-inline-notice { margin:0; font-size:12px; color:var(--dsw-alias-label-secondary,#646a73); overflow-wrap:anywhere; }
 .ddf-board-inline-notice[data-kind="error"] { color:var(--dsw-alias-state-danger-primary,#d14343); }
-.ddf-board-decision { border:1px solid var(--dsw-alias-border-l1,#dfe5ee); border-radius:10px; overflow:hidden; background:var(--dsw-alias-bg-layer-1,#fff); }
-.ddf-board-decision-main { display:grid; grid-template-columns:minmax(0,.9fr) minmax(0,1.25fr); }
-.ddf-board-decision-main h2 { margin:0 0 8px; font-size:12px; color:var(--dsw-alias-label-secondary,#646a73); font-weight:600; }
-.ddf-board-decision-difficulty { padding:19px 20px; border-left:3px solid var(--ddf-board-accent); background:var(--dsw-alias-bg-layer-2,#f5f6f7); background:color-mix(in srgb,var(--ddf-board-accent) 7%,var(--dsw-alias-bg-layer-1,#fff)); }
-.ddf-board-decision-level { display:flex; align-items:baseline; flex-wrap:wrap; gap:12px; }
-.ddf-board-decision-level strong { font-size:27px; line-height:1.25; font-weight:650; color:var(--dsw-alias-label-primary,#1f2329); }
-.ddf-board-decision-level > span { color:var(--ddf-board-accent); font:600 13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
-.ddf-board-decision-signals { margin:10px 0 0; font-size:13px; color:var(--dsw-alias-label-primary,#1f2329); overflow-wrap:anywhere; }
-.ddf-board-decision-note { margin:6px 0 0; font-size:12px; line-height:1.6; color:var(--dsw-alias-label-secondary,#646a73); overflow-wrap:anywhere; }
-.ddf-board-decision-routes { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.1fr); align-items:start; gap:18px; padding:19px 20px; }
-.ddf-board-decision-route { color:var(--ddf-board-accent); font-size:14px; font-weight:650; overflow-wrap:anywhere; }
-.ddf-board-decision-actual { border-left:2px solid var(--ddf-board-accent); padding-left:12px; min-width:0; }
-.ddf-board-decision-actual > strong { color:var(--dsw-alias-label-primary,#1f2329); font-size:14px; font-weight:650; }
-.ddf-board-decision-counters { display:flex; align-items:baseline; flex-wrap:wrap; gap:10px 22px; padding:11px 20px; border-top:1px solid var(--dsw-alias-border-l1,#dfe5ee); }
-.ddf-board-decision-count { display:flex; align-items:baseline; gap:7px; color:var(--dsw-alias-label-secondary,#646a73); font-size:12px; }
-.ddf-board-decision-count > strong { color:var(--dsw-alias-label-primary,#1f2329); font:600 16px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
-.ddf-board-decision-cumulative { color:var(--dsw-alias-label-secondary,#646a73); font-size:11px; }
-.ddf-board-decision-interception { flex:1 1 240px; min-width:0; }
-.ddf-board-decision-interception > summary { color:var(--ddf-board-accent); font-size:12px; }
-.ddf-board-decision-interception p { margin:6px 0 0; color:var(--dsw-alias-label-secondary,#646a73); font-size:12px; overflow-wrap:anywhere; }
-.ddf-board-decision-legacy { padding:0 20px 11px; }
-@media (max-width:960px){ .ddf-board-decision-main { grid-template-columns:1fr; } .ddf-board-task-facts { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+.ddf-board-decision { border:0; border-radius:0; overflow:visible; background:transparent; margin-top:.625rem; padding-top:.625rem; border-top:1px solid var(--ddf-focus-hairline,var(--dsw-alias-border-l1,#dfe5ee)); }
+.ddf-acc-kv-box>h3+.ddf-board-decision { margin-top:0; padding-top:0; border-top:0; }
+.ddf-board-decision-main { display:flex; flex-direction:column; gap:.625rem; }
+.ddf-board-decision-main h2 { margin:0 0 .25rem; font-size:.75rem; line-height:1.4; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); font-weight:500; }
+.ddf-board-decision-difficulty { display:flex; flex-wrap:wrap; align-items:baseline; justify-content:space-between; gap:.25rem .625rem; padding:0 0 .625rem; border-left:0; border-bottom:1px solid var(--ddf-focus-hairline,var(--dsw-alias-border-l1,#dfe5ee)); background:transparent; }
+.ddf-board-decision-difficulty > h2 { margin:0; }
+.ddf-board-decision-level { display:flex; align-items:center; flex-wrap:wrap; gap:.375rem .625rem; }
+.ddf-board-decision-level strong { font-size:.875rem; line-height:1.45; font-weight:600; color:var(--ddf-focus-ink,var(--dsw-alias-label-primary,#1f2329)); }
+.ddf-board-decision-level > span { color:var(--ddf-focus-blue,var(--ddf-board-accent,#007aff)); font:600 .8125rem/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+.ddf-board-decision-signals { flex:1 1 100%; margin:0; font-size:.8125rem; line-height:1.5; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); overflow-wrap:anywhere; }
+.ddf-board-decision-signals:empty { display:none; }
+.ddf-board-decision-note { margin:.25rem 0 0; font-size:.75rem; line-height:1.55; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); overflow-wrap:anywhere; }
+.ddf-board-decision-routes { display:flex; flex-direction:column; gap:.625rem; padding:0; }
+.ddf-board-decision-route { color:var(--ddf-focus-blue,var(--ddf-board-accent,#007aff)); font-size:.8125rem; font-weight:600; overflow-wrap:anywhere; }
+.ddf-board-decision-actual { border-left:0; padding-left:0; padding-top:.625rem; border-top:1px solid var(--ddf-focus-hairline,var(--dsw-alias-border-l1,#dfe5ee)); min-width:0; }
+.ddf-board-decision-actual > strong { color:var(--ddf-focus-ink,var(--dsw-alias-label-primary,#1f2329)); font-size:.8125rem; font-weight:600; line-height:1.5; }
+.ddf-board-decision .ddf-board-execution-diagnostics { margin-top:.625rem; padding-top:.625rem; border-top:1px solid var(--ddf-focus-hairline,var(--dsw-alias-border-l1,#dfe5ee)); }
+.ddf-board-decision .ddf-board-execution-diagnostics > summary { color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); font-size:.75rem; }
+.ddf-board-decision .ddf-board-execution-diagnostics > p { margin:.375rem 0 0; font-size:.75rem; line-height:1.55; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); }
+.ddf-board-decision-counters { display:flex; align-items:baseline; flex-wrap:wrap; gap:.375rem 1rem; margin-top:.625rem; padding:.625rem 0 0; border-top:1px solid var(--ddf-focus-hairline,var(--dsw-alias-border-l1,#dfe5ee)); }
+.ddf-board-decision-count { display:inline-flex; align-items:baseline; flex-wrap:wrap; gap:0 .375rem; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); font-size:.75rem; line-height:1.5; }
+.ddf-board-decision-count > strong { color:var(--ddf-focus-ink,var(--dsw-alias-label-primary,#1f2329)); font:600 .875rem/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-variant-numeric:tabular-nums; }
+.ddf-board-decision-cumulative { color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); font-size:.75rem; white-space:nowrap; }
+.ddf-board-decision-interception { flex:1 1 100%; min-width:0; }
+.ddf-board-decision-interception > summary { color:var(--ddf-focus-blue,var(--ddf-board-accent,#007aff)); font-size:.75rem; }
+.ddf-board-decision-interception p { margin:.375rem 0 0; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); font-size:.75rem; overflow-wrap:anywhere; }
+.ddf-board-decision-legacy { padding:.375rem 0 0; }
+@media (max-width:960px){ .ddf-board-task-facts { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @media (max-width:720px){
   .ddf-board { padding:18px 14px 28px; }
   .ddf-board-header,.ddf-board-hero { grid-template-columns:1fr; display:grid; gap:14px; }
@@ -3258,9 +3267,6 @@ window.__ModuleLoader__.load({
   .ddf-board-progress-head,.ddf-board-section-head { flex-wrap:wrap; }
   .ddf-board-task-head { flex-direction:column; gap:8px; }
   .ddf-board-task-status { align-self:flex-start; }
-  .ddf-board-decision-routes { grid-template-columns:1fr; }
-  .ddf-board-decision-main > div { padding:16px; }
-  .ddf-board-decision-counters { padding:11px 16px; gap:10px 16px; }
 }
 @media (max-width:380px){ .ddf-board { gap:12px; padding:16px 12px 24px; } .ddf-board-hero,.ddf-board-task { padding:12px; } .ddf-board-metric { padding:12px; } .ddf-board-metric-value { font-size:18px; } .ddf-board-title { font-size:22px; } }
 `
@@ -3344,10 +3350,15 @@ window.__ModuleLoader__.load({
         : dependent.length ? t('view.actualDependency')
         : tasks.some(task => ['starting', 'running'].includes(task.audit?.status)) ? t('view.actualAudit')
         : running ? t('view.actualRunning') : status === 'review' ? t('view.acceptanceReview') : t('view.actualQueued')
-      const count = (key, label) => h('div', { className: 'ddf-board-decision-count', key },
+      const count = (key, label, extra = null) => h('div', { className: 'ddf-board-decision-count', key },
         h('span', null, t('table.' + label)),
-        h('strong', null, Number.isFinite(session?.turnStats?.[key]) ? String(session.turnStats[key]) : t('cfg.unknown')))
+        h('strong', null, Number.isFinite(session?.turnStats?.[key]) ? String(session.turnStats[key]) : t('cfg.unknown')),
+        extra)
       const cumulative = session?.sessionStats?.denied ?? session?.denied
+      const cumulativeTag = Number.isFinite(cumulative)
+        ? h('span', { className: 'ddf-board-decision-cumulative' }, '· ' + fill(t('table.cumulative'), { count: cumulative }))
+        : null
+      const showAssociationInDetails = !(!plan && semantic && !pending.length)
       return h('section', { className: 'ddf-board-decision', 'aria-label': t('view.decisionTitle') },
         h('div', { className: 'ddf-board-decision-main' },
           h('div', { className: 'ddf-board-decision-difficulty' },
@@ -3356,7 +3367,7 @@ window.__ModuleLoader__.load({
             h('p', { className: 'ddf-board-decision-signals' }, plan ? reasons || t('plans.modelReasonUnknown') : semantic ? pending.map(message => message.text).join('；') : signalsText(t, difficulty))),
           h('div', { className: 'ddf-board-decision-routes' },
             h('div', null, h('h2', null, t('decision.title')),
-              DecisionDetails({ t, decision, current: decisionCurrent, resolution: decisionState?.messageResolution, pending: decisionState?.pendingMessages }),
+              DecisionDetails({ t, decision, current: decisionCurrent, resolution: decisionState?.messageResolution, pending: decisionState?.pendingMessages, showAssociation: showAssociationInDetails, omitChoicePrefix: true }),
               concurrent ? h('p', { className: 'ddf-board-decision-note' }, t('decision.concurrent')) : null,
               plan ? h('p', { className: 'ddf-board-decision-note' }, t(tasks.some(task => requiresAudit(task) || task.audit) ? 'view.complexAudit' : 'view.routineAcceptance')) : null),
             h('div', { className: 'ddf-board-decision-actual' }, h('h2', null, t('view.actualArrangement')), h('strong', null, actual),
@@ -3368,8 +3379,7 @@ window.__ModuleLoader__.load({
           h('p', null, level ? t('level.' + level) : t('cfg.unknown'), ' · ', Number.isFinite(difficulty?.score) ? fill(t('difficulty.score'), { score: difficulty.score }) : '', ' · ', signalsText(t, difficulty)),
           h('p', null, t('view.suggestedRoute') + '：', routeLabel(t, route), ' · ', routeReasonsText(t, route)),
           h('p', { className: 'ddf-board-decision-note' }, t('view.decisionHint'))) : null,
-        h('div', { className: 'ddf-board-decision-counters' }, count('direct', 'direct'), count('delegated', 'delegated'), count('denied', 'denied'),
-          Number.isFinite(cumulative) ? h('span', { className: 'ddf-board-decision-cumulative' }, fill(t('table.cumulative'), { count: cumulative })) : null,
+        h('div', { className: 'ddf-board-decision-counters' }, count('direct', 'direct'), count('delegated', 'delegated'), count('denied', 'denied', cumulativeTag),
           session?.last?.tool ? h('details', { className: 'ddf-board-decision-interception' },
             h('summary', null, t('table.last') + '：', h('code', null, session.last.tool)),
             h('p', null, session.last.message || t('last.' + session.last.kind))) : null),
@@ -3881,10 +3891,6 @@ window.__ModuleLoader__.load({
 .ddf-focus-context>summary { cursor:pointer; color:var(--dsw-alias-label-secondary,#646a73); width:fit-content; }
 .ddf-focus-context .ddf-board-hero { margin-top:.75rem; padding:.75rem .9375rem; }
 .ddf-focus-context .ddf-board-goal { font-size:.875rem; }
-.ddf-focus-context .ddf-board-decision { margin-top:.75rem; }
-.ddf-focus-context .ddf-board-decision-main { grid-template-columns:1fr 1.3fr; }
-.ddf-focus-context .ddf-board-decision-level strong { font-size:1.375rem; }
-.ddf-focus-context .ddf-board-decision-signals,.ddf-focus-context .ddf-board-decision-note { font-size:.75rem; }
 .ddf-focus-context .ddf-board-diagnostics { margin-top:.625rem; }
 .ddf-focus-notices { flex:none; padding:0 var(--ddf-acc-gutter,max(24px,calc((100% - 880px)/2))); font-size:.75rem; }
 .ddf-focus-notices:empty { display:none; }
@@ -3947,7 +3953,6 @@ window.__ModuleLoader__.load({
  .ddf-focus-board .ddf-board-title { font-size:1rem; }
  .ddf-focus-board .ddf-board-actions { justify-content:flex-start; }
  .ddf-focus-context { padding:0 1rem .625rem; }
- .ddf-focus-context .ddf-board-decision-main { grid-template-columns:minmax(0,1fr); }
  .ddf-focus-members { padding:.5625rem 1rem; }
  .ddf-focus-members button { max-width:175px; }
  .ddf-focus-messages { padding:1rem; }
@@ -4159,9 +4164,12 @@ window.__ModuleLoader__.load({
 
       const workerModel = tasks.map(task => task.modelRoute?.actual ?? task.modelRoute?.resolved ?? task.model).find(Boolean)?.model
       const decisionState = planDecisionState(plan, session), decisionPending = decisionState?.decisionCurrent === false
+      const showBoardDecision = Boolean(plan || session || route)
       const decisionRows = [
-        [t('acc.direct.mode'), decisionPending ? t('decision.newMessage') : decision?.mode ? t('decision.' + decision.mode) + ' · ' + t(decision.mode === 'direct' ? 'acc.modeDirectDetail' : 'acc.modeDelegateDetail') : t('decision.unrecorded')],
-        [t('acc.direct.reason'), decisionReasonOf(t, decisionState)],
+        ...(showBoardDecision ? [] : [
+          [t('acc.direct.mode'), decisionPending ? t('decision.newMessage') : decision?.mode ? t('decision.' + decision.mode) + ' · ' + t(decision.mode === 'direct' ? 'acc.modeDirectDetail' : 'acc.modeDelegateDetail') : t('decision.unrecorded')],
+          [t('acc.direct.reason'), decisionReasonOf(t, decisionState)],
+        ]),
         [t('acc.execModel'), workerModel || t('cfg.unknown')],
         [t('acc.auditMode'), tasks.some(task => task.audit || task.reviewPolicy === 'independent') ? t('audit.title') : t('view.auditCoordinator')],
         [t('acc.attempts'), plan?.activationBudget ? plan.activationBudget.used + ' / ' + plan.activationBudget.limit : t('cfg.unknown')]
@@ -4208,9 +4216,10 @@ window.__ModuleLoader__.load({
           previous ? h('details', { className: 'ddf-board-diagnostics', 'data-previous-request': previous.source?.messageId || 'unknown' },
             h('summary', null, t('view.otherRequest')), h('p', null, previous.goal, ' · ', previous.completion ? completionLabel(t, previous.completion) : t('status.' + previous.status)),
             h('p', null, previous.source?.text || t('view.unknownSource')), h('p', null, t('view.message') + '：', previous.source?.messageId || '—')) : null,
-          ...decisionRows.map(([key, value], index) => h('div', { key: index, className: 'ddf-acc-kv' },
-            h('span', { className: 'k' }, key), h('span', { className: 'v' }, value))),
-          plan || session || route ? h(BoardDecision, { t, session, plan, status, running }) : null,
+          showBoardDecision ? h(BoardDecision, { t, session, plan, status, running }) : null,
+          h('div', { className: showBoardDecision ? 'ddf-acc-decision-meta' : undefined },
+            ...decisionRows.map(([key, value], index) => h('div', { key: index, className: 'ddf-acc-kv' },
+              h('span', { className: 'k' }, key), h('span', { className: 'v' }, value)))),
           h('div', { className: 'ddf-focus-notices' },
             h(CoordinationIssueNotice, { t, plan }),
             !plan?.completion && plan?.coordinatorIssue && !plan.coordinatorIssue.resolvedAt && !plan.cancelled ? h(ServiceIssueNotice, { t, issue: plan.coordinatorIssue }) : null,
