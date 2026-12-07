@@ -4377,6 +4377,140 @@ test('continuous model output without new evidence requests one progress review 
   assert.equal(f.parent.injected.filter(message => message.source.kind === 'delegation-supervision').length, 1)
 })
 
+function observedStream(f, source, signal = new AbortController().signal) {
+  return f.emit('llm/stream', { sessionId: f.children[0].id, provider: 'local', model: 'cheap', messages: [], signal }, source)
+}
+
+function queueTestSteer(f) {
+  f.ctx.subagents.sendMessage = async (_parent, childId, content) => {
+    f.emit('session/event', { id: childId }, { type: 'agent/inbox/spliced', data: {
+      target: 'next-step', inserted: [{ id: 'queued-steer', source: { kind: 'agent' }, content }],
+    } })
+    return 'queued-steer'
+  }
+}
+
+test('stream supervision shows live reasoning and output counts and clears them on finish', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
+  const f = await fixture(); await f.plan([card('a')]); await f.execute('delegation_run')
+  const startedAt = Date.now()
+  const stream = observedStream(f, async function* () {
+    yield { type: 'block-start', index: 0, blockType: 'reasoning' }
+    yield { type: 'block-delta', index: 0, delta: { text: 'abc' } }
+    yield { type: 'block-delta', index: 1, delta: { type: 'reasoning-delta', text: 'defg' } }
+    yield { type: 'reasoning-delta', index: 1, text: 'hi' }
+    yield { type: 'block-delta', index: 2, delta: { type: 'text-delta', text: 'xyz' } }
+    yield { type: 'block-delta', index: 3, delta: { arguments: '{}', input: 'arg' } }
+    yield { type: 'tool-call-delta', index: 3, argumentsDelta: '{}' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })[Symbol.asyncIterator]()
+  for (let i = 0; i < 7; i++) await stream.next()
+  t.mock.timers.tick(250)
+  const summary = JSON.parse(f.render('delegation_status', {}, await f.execute('delegation_status')))
+  assert.deepEqual(summary.plan.tasks[0].supervision.currentRequest,
+    { startedAt, elapsedMs: 250, reasoningChars: 9, outputChars: 10 })
+  const detail = (await f.execute('delegation_status', { taskId: 'a', detail: 'full' })).task.supervision
+  assert.deepEqual(detail.currentRequest, summary.plan.tasks[0].supervision.currentRequest)
+  const archived = await f.engine.readArchive(f.snapshot().archive.id)
+  assert.equal(archived.plan.tasks[0].supervision.currentRequest, undefined)
+  assert.equal((await stream.next()).value.type, 'finish')
+  assert.equal((await f.execute('delegation_status', { taskId: 'a' })).task.supervision.currentRequest, undefined)
+  await stream.next()
+})
+
+for (const scenario of [
+  { name: 'long finish error wakes the coordinator', durationMs: 180_000, wake: true },
+  { name: 'short finish error is recorded quietly', durationMs: 1000, wake: false },
+  { name: 'short rejected stream with queued steer wakes the coordinator', durationMs: 1000, queued: true, wake: true },
+]) {
+  test('stream supervision: ' + scenario.name, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
+    const f = await fixture(); await f.plan([card('a')]); await f.execute('delegation_run')
+    const message = 'Stream ended without finish_reason'
+    const stream = observedStream(f, async function* () {
+      yield { type: 'reasoning-delta', index: 0, text: 'thinking' }
+      t.mock.timers.tick(scenario.durationMs)
+      if (scenario.queued) throw Object.assign(new Error(message), { code: 'TRANSPORT' })
+      yield { type: 'finish', reason: { kind: 'error', failure: { code: 'TRANSPORT', message } } }
+    })[Symbol.asyncIterator]()
+    await stream.next()
+    if (scenario.queued) {
+      queueTestSteer(f)
+      const result = await f.execute('delegation_control', { taskId: 'a', action: 'steer', message: '缩小当前步骤' })
+      assert.equal(result.queuedForNextStep, true)
+      await assert.rejects(stream.next(), { code: 'TRANSPORT' })
+    } else {
+      assert.equal((await stream.next()).value.type, 'finish')
+      await stream.next()
+    }
+    await f.engine.history()
+    await new Promise(resolve => setImmediate(resolve))
+    const summary = JSON.parse(f.render('delegation_status', {}, await f.execute('delegation_status')))
+    const state = summary.plan.tasks[0].supervision
+    assert.equal(state.currentRequest, undefined)
+    assert.deepEqual(state.lastStreamError, { at: Date.now(), code: 'TRANSPORT', message,
+      durationMs: scenario.durationMs, reasoningChars: 8, outputChars: 0 })
+    const events = (await readFile(path.join(f.snapshot().archive.directory, 'events.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse)
+    assert.deepEqual(events.filter(event => event.type === 'task.stream_error').map(event => event.streamError), [state.lastStreamError])
+    assert.equal(state.pending?.code, scenario.wake ? 'STREAM_ERROR_RETRY' : undefined)
+    const alerts = f.parent.injected.filter(item => item.source.kind === 'delegation-supervision')
+    assert.equal(alerts.length, Number(scenario.wake))
+    if (scenario.wake) assert.match(JSON.stringify(alerts[0].content), /TRANSPORT.*next-step.*stop/)
+  })
+}
+
+test('queued steer after no new evidence wakes the coordinator once more and allows stop', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
+  const f = await fixture(); await f.plan([card('a')]); await f.execute('delegation_run')
+  queueTestSteer(f)
+  const stream = observedStream(f, async function* () {
+    for (;;) yield { type: 'reasoning-delta', index: 0, text: 'more' }
+  })[Symbol.asyncIterator]()
+  for (let i = 0; i < 10; i++) {
+    await stream.next()
+    t.mock.timers.tick(60_000)
+  }
+  await f.engine.history()
+  assert.equal(f.snapshot().tasks[0].supervision.pending?.code, 'NO_NEW_EVIDENCE')
+  const result = await f.execute('delegation_control', { taskId: 'a', action: 'steer', message: '先完成最小可验证步骤' })
+  assert.equal(result.messageId, 'queued-steer')
+  assert.equal(result.queuedForNextStep, true)
+  assert.match(result.note, /stop/)
+  const summary = JSON.parse(f.render('delegation_status', {}, await f.execute('delegation_status')))
+  assert.equal(summary.plan.tasks[0].supervision.steerPending, true)
+  t.mock.timers.tick(9 * 60_000)
+  assert.equal(f.snapshot().tasks[0].supervision.pending, null)
+  t.mock.timers.tick(60_000)
+  const pending = f.snapshot().tasks[0].supervision.pending
+  assert.equal(pending?.code, 'STEER_STALLED')
+  assert.match(pending.reason, /next-step.*20\.0 分钟.*40 字.*stop/)
+  await f.engine.history()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(f.parent.injected.filter(item => item.source.kind === 'delegation-supervision').length, 2)
+  f.emit('session/event', f.children[0], { type: 'agent/inbox/spliced', data: { target: 'next-step', start: 0, removedCount: 1 } })
+  assert.equal((await f.execute('delegation_status', { taskId: 'a' })).task.supervision.steerPending, false)
+  await stream.return()
+  await f.execute('delegation_control', { taskId: 'a', action: 'stop', reason: '先停下当前步骤，缩小范围再重试' })
+  assert.equal(f.snapshot().tasks[0].status, 'cancelled')
+})
+
+
+test('new tool evidence prevents a stalled-steer reminder even while steer remains queued', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
+  const f = await fixture(); await f.plan([card('a')]); await f.execute('delegation_run')
+  queueTestSteer(f)
+  const result = await f.execute('delegation_control', { taskId: 'a', action: 'steer', message: '先检查当前文件' })
+  assert.equal(result.queuedForNextStep, true)
+  assert.equal(f.snapshot().tasks[0].supervision.lastCorrection.alert, null)
+  t.mock.timers.tick(60_000)
+  f.engine.observe({ agent: f.children[0], name: 'read', callId: 'read-after-steer', arguments: { file_path: 'result.txt' } },
+    { isError: false, content: [{ type: 'text', text: 'new evidence' }] })
+  t.mock.timers.tick(9 * 60_000)
+  assert.equal((await f.execute('delegation_status', { taskId: 'a' })).task.supervision.steerPending, true)
+  assert.equal(f.snapshot().tasks[0].supervision.notices.STEER_STALLED, undefined)
+  assert.equal(f.parent.injected.length, 0)
+})
+
 test('an active tool and new read evidence do not trigger a no-new-evidence inquiry', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
   const f = await fixture(); await f.plan([card('a', { writes: ['result.txt'] })]); await f.execute('delegation_run')

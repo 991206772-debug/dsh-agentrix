@@ -118,7 +118,10 @@ function compactSupervision(state) {
   return { pending: state.pending ? { ...state.pending, reason: brief(state.pending.reason, 600) } : null,
     checkpoint: state.checkpoint ? { ...state.checkpoint, summary: brief(state.checkpoint.summary, 300), nextStep: brief(state.checkpoint.nextStep, 300) } : null,
     ...(state.checkpointRecovery ? { checkpointRecovery: { failures: state.checkpointRecovery.failures, suspended: state.checkpointRecovery.suspended } } : {}),
-    lastProgress: state.lastProgress ?? null }
+    lastProgress: state.lastProgress ?? null,
+    ...(state.currentRequest ? { currentRequest: state.currentRequest } : {}),
+    ...(state.steerPending !== undefined ? { steerPending: state.steerPending } : {}),
+    ...(state.lastStreamError ? { lastStreamError: state.lastStreamError } : {}) }
 }
 function compactTask(task) {
   return { id: task.id, title: task.title, status: task.status, attempts: task.attempts,
@@ -401,7 +404,10 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
   const shellInvocations = new Map(), shellFinalizations = new Map()
   const coordinationFailures = new Set(), coordinationCalls = new Map(), coordinationRestrictions = new Map()
   const toolDefinitions = new Map(), reportSchemas = new Map()
-  const inboxes = new Map()
+  const inboxes = new Map(), currentRequests = new WeakMap()
+  const isSteerPending = task => inboxes.get(task.childId)?.['next-step']?.includes(task.supervision?.lastCorrection?.messageId) ?? false
+  const canStop = '可继续等待，或用 delegation_control({action:"stop", taskId, reason}) 止损，缩小步骤后 retry 或由主控接手。'
+  const streamFacts = ({ reasoningChars, outputChars }) => `思考约 ${reasoningChars} 字、输出约 ${outputChars} 字`
   const cancelPrompts = new Map()
   const cancellingPlans = new Map(), stopCleanups = new WeakMap(), notificationTimers = new Map(), notifying = new WeakMap(), notificationOperations = new Set()
   const records = createTaskRecords(file), pendingRecords = new Map()
@@ -906,7 +912,9 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     if (!tasks.length || closed || plan.cancelled || plan.wakeSuppressed) return false
     const now = Date.now()
     for (const task of tasks) task.supervision.pending.deliveredAt = now
-    const instruction = tasks.every(task => task.supervision.pending.advisory)
+    const canStopTask = tasks.some(task => ['STEER_STALLED', 'STREAM_ERROR_RETRY'].includes(task.supervision.pending.code))
+    const instruction = canStopTask ? '请用 delegation_status 核对进展和队列，再按各任务的提醒决定是否继续。\n'
+      : tasks.every(task => task.supervision.pending.advisory)
       ? '请按 delegation_status 的阶段结论与工具证据核对：原用户要求是否已满足、是否有新成果、是否重复检查。用 delegation_control steer 向原代理说明实际判断与下一步；有进展继续，达标后提交报告，有偏离则定向纠正。提醒不是验收，不因提醒停止或新开代理。\n'
       : '执行中的任务出现重复故障，请读取 delegation_status 核对证据，并向原子代理给出具体纠正，不重复派发或代做实现。\n'
     agent.inject(runtimeMessage(plan, instruction +
@@ -936,6 +944,12 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       else if (service('agents')?.get(plan.sessionId) === handle.parent && deliverSupervision(plan, handle.parent)) await save()
     }).catch(error => { storageError = messageOf(error) })
   }
+  function steerStallAt(task) {
+    const state = task.supervision, correction = state.lastCorrection
+    return !state.notices.STEER_STALLED && !state.pending && state.activity?.kind !== 'tool' && correction &&
+      (correction.alert?.code === 'NO_NEW_EVIDENCE' || isSteerPending(task)) &&
+      (state.lastProgressAt ?? 0) <= (correction.progressAt ?? 0) ? correction.at + state.idleMs : Infinity
+  }
   function scheduleSupervision(plan, task, handle) {
     if (!handle) return
     clearTimeout(handle.watchdog)
@@ -944,8 +958,11 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     const idleAt = (state.lastActivityAt ?? state.startedAt) + state.idleMs
     const progressAt = state.notices.NO_NEW_EVIDENCE || state.notices.NO_ACTIVITY || state.pending || state.activity?.kind === 'tool'
       ? Infinity : (state.lastProgressAt ?? state.startedAt) + state.idleMs
+    const stalledAt = steerStallAt(task)
+    // Once the coordinator has responded to NO_NEW_EVIDENCE, a generic idle alert must not preempt the steer follow-up.
+    const followup = Number.isFinite(stalledAt) && state.lastCorrection.alert?.code === 'NO_NEW_EVIDENCE'
     const nextAt = Math.min(state.notices.ELAPSED_TIME ? Infinity : state.remindAt,
-      state.notices.NO_ACTIVITY || state.pending ? Infinity : idleAt, progressAt)
+      state.notices.NO_ACTIVITY || state.pending || followup ? Infinity : idleAt, progressAt, stalledAt)
     if (!Number.isFinite(nextAt)) return
     handle.watchdog = setTimeout(() => {
       if (task.execution || closed || handle.settling || handle.controller.signal.aborted || !LIVE.includes(task.status)) return
@@ -955,7 +972,16 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
         remember(plan, 'task.reminder', '已达到运行时间提醒；不停止、不换代理，原任务继续。', task)
         backgroundSave()
       }
-      if (!state.notices.NO_ACTIVITY && !state.pending && now >= (state.lastActivityAt ?? state.startedAt) + state.idleMs) {
+      const stalledAt = steerStallAt(task)
+      if (now >= stalledAt) {
+        state.notices.STEER_STALLED = now
+        const request = currentRequests.get(task)
+        const queue = isSteerPending(task) ? 'steer 仍在 next-step 队列' : 'steer 已不在 next-step 队列'
+        const stream = request ? `当前单步已持续 ${((now - request.startedAt) / 60_000).toFixed(1)} 分钟（${streamFacts(request)}）` : '当前没有进行中的模型请求'
+        requestSupervision(plan, task, handle, { code: 'STEER_STALLED', advisory: true,
+          reason: `上次 steer 后已过 ${state.idleMs / 60_000} 分钟，仍无新工具证据或阶段结论。 ${queue}，${stream}。 ${canStop}` })
+      } else if (!(Number.isFinite(stalledAt) && state.lastCorrection.alert?.code === 'NO_NEW_EVIDENCE') &&
+        !state.notices.NO_ACTIVITY && !state.pending && now >= (state.lastActivityAt ?? state.startedAt) + state.idleMs) {
         state.notices.NO_ACTIVITY = now
         requestSupervision(plan, task, handle, { code: 'NO_ACTIVITY', advisory: true,
           reason: '长时间没有新的活动，请核对模型或工具是否仍在执行；此提醒不会停止任务或消耗纠偏次数。', evidence: [] })
@@ -2376,7 +2402,10 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       backgroundSave()
       throw error
     }
-    const alert = observeRequest(task, Date.now())
+    const state = task.supervision, startedAt = Date.now()
+    const current = { startedAt, reasoningChars: 0, outputChars: 0 }
+    currentRequests.set(task, current)
+    const alert = observeRequest(task, startedAt)
     usageLedger.observeRequest(usageFor(request.sessionId, expected), usageTarget(request.sessionId, expected, request))
     if (alert) remember(plan, 'task.reminder', alert.reason, task)
     scheduleSupervision(plan, task, handle)
@@ -2387,21 +2416,54 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
         { modelRoute: clone(task.modelRoute) })
     }
     backgroundSave()
-    const stream = trackOutput(request.sessionId, next())
-    onChange(plan.sessionId)
-    if (!stream?.[Symbol.asyncIterator]) return stream
-    return (async function* () {
-      let received = false
-      for await (const chunk of stream) {
-        task.supervision.lastActivityAt = Date.now()
-        if (!received && ['block-start', 'block-delta'].includes(chunk.type)) {
-          received = true
-          task.supervision.activity = { kind: 'model', at: Date.now() }
-          backgroundSave()
-          onChange(plan.sessionId)
-        }
-        yield chunk
+    const finishRequest = (error, failed = false) => {
+      if (currentRequests.get(task) !== current) return
+      currentRequests.delete(task)
+      if (!failed || request.signal?.aborted || handle.controller.signal.aborted || error?.name === 'AbortError') return
+      const at = Date.now(), durationMs = at - startedAt
+      const message = brief(error?.message ?? error ?? '模型流异常结束', 400)
+      const code = error?.code ?? (message.includes('Stream ended without finish_reason') ? 'TRANSPORT' : 'UNKNOWN')
+      state.lastStreamError = { at, code, message, durationMs, reasoningChars: current.reasoningChars, outputChars: current.outputChars }
+      remember(plan, 'task.stream_error', `模型流错误（${code}）：${message}`, task, { streamError: clone(state.lastStreamError) })
+      const previous = state.pending
+      if ((durationMs >= 3 * 60_000 || isSteerPending(task)) && !previous) {
+        requestSupervision(plan, task, handle, { code: 'STREAM_ERROR_RETRY', advisory: true,
+          reason: `本次模型流在 ${(durationMs / 60_000).toFixed(1)} 分钟后断开（${streamFacts(current)}）。${code}: ${message}。宿主自动重试同一步时，next-step 队列中的 steer 不会被消费。 ${canStop}` })
       }
+      if (state.pending === previous) void save().catch(error => { storageError = messageOf(error) })
+    }
+    let stream
+    try { stream = trackOutput(request.sessionId, next()) }
+    catch (error) { finishRequest(error, true); throw error }
+    onChange(plan.sessionId)
+    if (!stream?.[Symbol.asyncIterator]) { finishRequest(); return stream }
+    return (async function* () {
+      const blocks = new Map()
+      let received = false
+      try {
+        for await (const chunk of stream) {
+          const now = Date.now()
+          if (currentRequests.get(task) === current) {
+            state.lastActivityAt = now
+            if (chunk.type === 'block-start') blocks.set(chunk.index, chunk.blockType ?? chunk.block?.type)
+            const isDelta = chunk.type?.endsWith('-delta')
+            if (isDelta) {
+              const delta = chunk.delta ?? chunk
+              const kind = delta.type === 'reasoning-delta' || blocks.get(chunk.index) === 'reasoning' ? 'reasoningChars' : 'outputChars'
+              for (const value of [delta.text, delta.arguments, delta.input, delta.argumentsDelta]) if (typeof value === 'string') current[kind] += value.length
+            }
+            if (!received && (chunk.type === 'block-start' || isDelta)) {
+              received = true
+              state.activity = { kind: 'model', at: now }
+              backgroundSave()
+              onChange(plan.sessionId)
+            }
+            if (chunk.type === 'finish') finishRequest(chunk.reason?.failure ?? chunk.reason?.error, chunk.reason?.kind === 'error')
+          }
+          yield chunk
+        }
+      } catch (error) { finishRequest(error, true); throw error }
+      finally { finishRequest() }
     })()
   }, { global: true }))
   const allowsVerification = exec => {
@@ -3005,15 +3067,21 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       }
       forwardInputs(plan, task, inputs, criteria, message, messageId)
       target.progress = { tool: '主控纠偏', at: Date.now(), message: brief(message, 500) }
-      if (target.supervision?.pending) {
-        const state = target.supervision
-        if (!state.pending.advisory) state.used++
-        state.lastCorrection = { at: Date.now(), message, messageId, alert: state.pending }
-        state.pending = null; state.failure = null
-        scheduleSupervision(plan, target, live.get(targetKey(plan, target)))
+      const state = target.supervision
+      const previous = state?.pending, wasQueued = isSteerPending(target)
+      if (state) {
+        state.lastCorrection = { at: Date.now(), message, messageId, alert: previous ?? null,
+          progressAt: state.lastProgressAt ?? state.startedAt, requestCount: state.metrics.requests }
+        if (previous) {
+          if (!previous.advisory) state.used++
+          state.pending = null; state.failure = null
+        }
+        if (previous || wasQueued || isSteerPending(target)) scheduleSupervision(plan, target, live.get(targetKey(plan, target)))
       }
       remember(plan, 'task.steered', '主 Agent 纠偏：' + message, task)
-      await save(); return { messageId }
+      await save()
+      return state?.activity?.kind === 'model' || isSteerPending(target) ? { messageId, queuedForNextStep: true,
+        note: 'steer 会在模型请求结束并进入下一步时消费。如果单步长时间未返回，可用 stop 止损。' } : { messageId }
     }
     if (args.action === 'stop') {
       const reason = task.protocolVersion >= 2 ? requireText(args.reason, '取消原因；完成后无需 stop，请提交报告并验收', 2000) : args.reason || '主控已停止任务'
@@ -3470,6 +3538,12 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     return { plan: snapshotPlan(plan) }
   }
   routeTool('delegation_run', '启动已经建立但未启动的计划，或在明确处理问题后继续原计划。新委派优先用 delegation_plan 的 start:true 一次完成。按依赖和全局并发限制派单；dispatchWait 时等通知，不反复调用。失败不自动重试，仍执行原模型、预算和恢复校验。', {}, [], runPlan)
+  function addStreamStatus(task, copy) {
+    if (!copy.supervision) return
+    const current = LIVE.includes(task.status) && currentRequests.get(task)
+    if (current) copy.supervision.currentRequest = { ...current, elapsedMs: Date.now() - current.startedAt }
+    if (copy.supervision.lastCorrection) copy.supervision.steerPending = isSteerPending(task)
+  }
   routeTool('delegation_status', '查询当前会话消息与计划摘要，无计划也可调用。context 返回消息摘要和真实 messageId；长消息以 messageId、detail:full 读取本会话完整原文，不能混用任务参数。旧计划回执仅作历史背景，按顶层 nextAction 继续。taskId、detail:full 读取一个任务详情；checkIndex 可分段读取验证原文，offset 从 0 开始，limit 默认 4000、最多 8000，按 nextOffset 继续。', {
     taskId: string, messageId: string, detail: { type: 'string', enum: ['summary', 'full'] }, checkIndex: { type: 'integer' }, offset: { type: 'integer' }, limit: { type: 'integer' },
   }, [], async (args, exec) => {
@@ -3504,11 +3578,16 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     }
     if (args.offset !== undefined || args.limit !== undefined) throw new Error('offset 和 limit 必须与 checkIndex 一起使用')
     if (args.taskId) {
-      const task = clone(taskOf(plan, args.taskId))
-      for (const target of task.audit ? [task, task.audit] : [task]) if (target.supervision) delete target.supervision.evidenceIndex
+      const source = taskOf(plan, args.taskId), task = clone(source)
+      for (const [original, copy] of [[source, task], [source.audit, task.audit]]) if (copy?.supervision) {
+        delete copy.supervision.evidenceIndex
+        addStreamStatus(original, copy)
+      }
       return { status: planStatus(plan), task, coordinationIssue: clone(plan.coordinationIssue ?? null), storageError }
     }
-    return { plan: snapshotPlan(plan), storageError }
+    const copy = snapshotPlan(plan), targets = targetsOf(plan)
+    targetsOf(copy).forEach((task, index) => addStreamStatus(targets[index], task))
+    return { plan: copy, storageError }
   })
   routeTool('delegation_wait', '无其他可验证任务时等待子代理或后台命令的结果，不调用模型轮询。第一项结果或用户新消息到达即返回；不消耗纠偏次数。用户取消优先。', {}, [], async (_args, exec) => {
     const { plan, parent } = ownPlan(exec)
