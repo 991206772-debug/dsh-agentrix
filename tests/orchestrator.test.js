@@ -1,6 +1,6 @@
 import { test, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, rmdir, stat, symlink, unlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import fs from 'node:fs'
@@ -566,6 +566,114 @@ test('fix dispatch and re-review carry only the affected criteria and reports in
   await f.execute('delegation_review', { taskId: 'a', verdict: 'accept', findings: ['C1', 'C2'].map(criterionId =>
     ({ criterionId, finding: '实际结果满足原验收标准', evidence: [proof.results[0].ref] })) })
   assert.equal(f.snapshot().completion.outcome, 'completed')
+})
+
+test('rework preserves coordinator feedback, referenced verification outputs and report paths', async () => {
+  const f = await fixture()
+  await f.plan([card('a', { complexity: 'complex', checks: [
+    { tool: 'read', arguments: { path: 'result.txt' } },
+    { tool: 'pwsh', arguments: { command: 'node --test' } },
+  ] })])
+  await f.execute('delegation_run'); await f.complete(0, { stopReason: 'completed', output: [] })
+  await f.finishAudit(1, { specVerdict: 'fail', qualityVerdict: 'pass', issues: [
+    { criterion: 0, severity: 'important', finding: '正文缺少必要字段', evidence: ['result.txt:2'] },
+  ] })
+  const { tasks: [original], archive } = f.snapshot()
+  const auditReportPath = original.audit.execution.reportPath
+  const shortOutput = '正文核对结果'
+  const longOutput = '检查失败明细'.repeat(500)
+  const execute = f.ctx.tools.execute
+  f.ctx.tools.execute = async exec => {
+    const result = await execute(exec)
+    result.content[0].text = exec.name === 'read' ? shortOutput : longOutput
+    return result
+  }
+  f.setExit(1)
+  const short = await f.execute('delegation_verify', { taskId: 'a', checkIndex: 0 })
+  const long = await f.execute('delegation_verify', { taskId: 'a', checkIndex: 1 })
+  assert.equal(await readFile(long.outputPath, 'utf8'), longOutput)
+  const rework = { taskId: 'a', verdict: 'rework', issues: [
+    { criterion: 0, severity: 'important', finding: '检查命令失败', evidence: [short.callId, long.ref] },
+    { criterion: 0, severity: 'important', finding: '重复引用正文的核验结果', evidence: [short.ref] },
+  ] }
+  for (const feedback of ['x'.repeat(6001), 42]) {
+    await assert.rejects(f.execute('delegation_review', { ...rework, feedback }), /返工说明/)
+    assert.equal(f.snapshot().tasks[0].issues.length, original.issues.length)
+    assert.equal(f.snapshot().tasks[0].status, 'review')
+  }
+  const feedback = '先补正文，再核对失败的命令输出。\n修复范围限于原问题。'
+  await f.execute('delegation_review', { ...rework, feedback })
+  const task = f.snapshot().tasks[0]
+  assert.ok(task.feedback.endsWith('主控补充指引：' + feedback))
+  assert.deepEqual(task.reworkContext.evidenceDetails, [
+    { callId: short.callId, ref: short.ref, tool: 'read', passed: true, summary: shortOutput },
+    { callId: long.callId, ref: long.ref, tool: 'pwsh', passed: false, exitCode: 1, outputPath: long.outputPath, summary: longOutput.slice(0, 500) },
+  ])
+  assert.equal(task.reworkContext.archivePath, archive.summaryPath)
+  assert.equal(task.reworkContext.auditReportPath, auditReportPath)
+  const prompt = f.calls[2].request.prompt[0].text
+  for (const fragment of [feedback, archive.summaryPath, auditReportPath,
+    `${short.callId}（${short.ref}） [read，通过]；摘要：${shortOutput}`,
+    `${long.callId}（${long.ref}） [pwsh，未通过，exit=1] 完整输出：${long.outputPath}；摘要：${longOutput.slice(0, 500)}`]) {
+    assert.ok(prompt.includes(fragment), fragment)
+  }
+  await f.complete(2, { stopReason: 'completed', output: [] })
+  const audit = f.calls[3].request.prompt[0].text
+  assert.ok(audit.includes(auditReportPath))
+  assert.ok(audit.includes(archive.summaryPath))
+})
+
+test('contextFiles are validated and included on both initial and focused rework dispatch', async () => {
+  const f = await fixture()
+  assert.ok(f.definition('delegation_plan').parameters.properties.tasks.items.properties.contextFiles)
+  for (const contextFiles of [[' '], 'docs/prd.md']) {
+    await assert.rejects(f.plan([card('a', { contextFiles })]), /关联参考文件/)
+    assert.equal(f.snapshot(), undefined)
+  }
+  const contextFiles = ['docs/prd.md', 'docs/handoff.md']
+  await f.plan([card('a', { contextFiles }), card('b', { contextFiles: [], dependsOn: ['a'] })])
+  assert.deepEqual(f.snapshot().tasks[0].contextFiles, contextFiles)
+  assert.equal(Object.hasOwn(f.snapshot().tasks[1], 'contextFiles'), false)
+  await f.execute('delegation_run'); await f.complete(0, { stopReason: 'completed', output: [] })
+  const proof = await f.execute('delegation_verify', { taskId: 'a', checkIndex: 0 })
+  await f.execute('delegation_review', { taskId: 'a', verdict: 'rework', issues: [
+    { criterion: 0, severity: 'important', finding: '需要按接口契约补齐字段', evidence: [proof.ref] },
+  ] })
+  for (const call of f.calls) {
+    assert.ok(call.request.prompt[0].text.includes('关联参考文件（按需只读）：' + contextFiles.join('、')))
+    assert.doesNotMatch(call.request.prompt[0].text, /主控准备记录/)
+  }
+  assert.match(f.calls[1].request.prompt[0].text, /本次仅修复原问题/)
+  await assert.rejects(stat(f.file + '.notes'), { code: 'ENOENT' })
+})
+
+test('worker dispatch links existing preparation notes for the current request only', async () => {
+  const source = { messageId: 'previous-request', text: '原需求' }
+  const f = await fixture({ source })
+  const previous = await f.execute('delegation_note', { kind: 'progress', content: '上个需求的进度' })
+  source.messageId = 'current-request'
+  const notes = []
+  for (const kind of ['task_plan', 'findings']) {
+    const { path: notePath } = await f.execute('delegation_note', { kind, content: kind + ' 内容' })
+    assert.equal(await readFile(notePath, 'utf8'), kind + ' 内容')
+    notes.push(notePath)
+  }
+  await f.plan([card('a'), card('b', { dependsOn: ['a'] })]); await f.execute('delegation_run')
+  const prompt = f.calls[0].request.prompt[0].text
+  assert.ok(prompt.includes('主控准备记录（按需只读）：' + notes.join('、')))
+  assert.ok(!prompt.includes(previous.path))
+
+  const directory = path.dirname(notes[0]), outside = path.join(f.directory, 'outside-notes')
+  await mkdir(outside)
+  await writeFile(path.join(outside, 'task_plan.md'), '越界准备记录')
+  await unlink(notes[0]); await unlink(notes[1]); await rmdir(directory)
+  await symlink(outside, directory, process.platform === 'win32' ? 'junction' : 'dir')
+  await f.complete(0, { stopReason: 'completed', output: [] })
+  const proof = await f.execute('delegation_verify', { taskId: 'a', checkIndex: 0 })
+  await f.execute('delegation_review', { taskId: 'a', verdict: 'accept', findings: [
+    { criterionId: 'C1', finding: '核对完毕', evidence: [proof.ref] },
+  ] })
+  assert.doesNotMatch(f.calls[1].request.prompt[0].text, /主控准备记录/)
 })
 
 test('new user criteria retain the full task brief and audit even when existing findings also need repair', async () => {

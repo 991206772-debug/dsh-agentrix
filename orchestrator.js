@@ -267,7 +267,9 @@ function validatePlan(args, stored = false) {
       if (!check.arguments || typeof check.arguments !== 'object' || Array.isArray(check.arguments) || JSON.stringify(check.arguments).length > 8000) throw new Error('验证工具 arguments 必须是 JSON 对象，最多 8000 字')
       return { tool: check.tool, arguments: clone(check.arguments), result: null }
     })
+    const contextFiles = input.contextFiles === undefined ? [] : strings(input.contextFiles, '关联参考文件', true)
     return { id, title: requireText(input.title, '任务标题', 160), instructions: requireText(input.instructions, '任务说明'),
+      ...(contextFiles.length ? { contextFiles } : {}),
       scope: requireText(input.scope, '边界'), outputs: strings(input.outputs, '交付物'), writes: strings(input.writes, '可修改路径', true),
       dependsOn: strings(input.dependsOn ?? [], '依赖', true), complexity: input.complexity, ...review,
       complexityReason: input.complexityReason == null ? null : requireText(input.complexityReason, '档位依据', 1000), modelRoute: null,
@@ -1636,19 +1638,32 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     if (!task) throw new Error(`任务 ${id} 不存在`)
     return task
   }
-  function workerPrompt(plan, task) {
+  function previousReportLinks({ reportPath, auditReportPath, archivePath }) {
+    return `前次执行报告：${reportPath}` +
+      (auditReportPath ? `；前次独立审查报告：${auditReportPath}` : '') +
+      (archivePath ? `；如需核对原任务完整约定，按需读取任务档案：${archivePath}` : '')
+  }
+  function workerPrompt(plan, task, notePaths = []) {
     const { fixes, criteria } = taskPromptScope(task)
     return [
       '你是执行者，使用配置的执行模型，按主控确定的目标、接口和边界完成任务，不再委派。可自行决定不改变接口、范围和验收要求的局部实现细节；影响需求含义、接口、数据或权限的不确定性，以及缺资料或能力不足，通过 delegation_report 报告 NEEDS_CONTEXT/BLOCKED 交回主控，不自行换模型或扩大范围。',
       '区分用户硬要求与主控建议。优先读取给定必读材料、使用已核实事实，参考材料按具体疑问读取，不重新全面调查。任务卡存在冲突或需要新增硬指标时把具体问题交主控裁决，不自行删减验收要求。',
-      `总目标：${plan.goal}`, `任务：${task.title}`, fixes ? `本次仅修复原问题。前次执行报告：${task.reworkContext.reportPath}；先按需读取已有结论和实际交付物，不重新全面调查。修复报告须说明修改位置及针对性验证结果。` : task.instructions, `边界：${task.scope}`,
+      `总目标：${plan.goal}`, `任务：${task.title}`, fixes ? `本次仅修复原问题。${previousReportLinks(task.reworkContext)}；先按需读取已有结论和实际交付物，不重新全面调查。修复报告须说明修改位置及针对性验证结果。` : task.instructions, `边界：${task.scope}`,
       `只允许修改：${task.writes.join('、') || '无（只读）'}`, `交付物：${task.outputs.join('、')}`,
+      task.contextFiles?.length ? `关联参考文件（按需只读）：${task.contextFiles.join('、')}` : '',
+      notePaths.length ? `主控准备记录（按需只读）：${notePaths.join('、')}` : '',
       fixes ? '本次修复相关标准（最终验收仍覆盖全部原标准）：' : '验收标准：', ...criteria.map(item => `${item.id}：${item.text}`),
       '自测步骤（与主控验证使用同一份任务卡；自测结果不代表已验收）：',
       ...task.checks.map((check, i) => `${i + 1}. ${check.tool} ${JSON.stringify(check.arguments)}`),
       '可计算检查尽量合并执行并复用成功结果；只在相关产物或要求变化、检查失败时重验。满足本次验收标准后立即提交报告，有顾虑列入 concerns；不为润色偏好或反推旧稿统计口径反复自审。',
       ...plan.tasks.filter(item => task.dependsOn.includes(item.id)).map(item => `已验收前置任务 ${item.id}：${item.execution ? item.execution.summary + '；完整报告：' + item.execution.reportPath : brief(item.report)}`),
       task.feedback ? `主控返工要求：${task.feedback}` : '',
+      ...(task.reworkContext?.evidenceDetails?.length ? [
+        '返工引用的主控验证证据摘录（无需仅凭 callId 重跑）：',
+        ...task.reworkContext.evidenceDetails.map(({ callId, ref, tool, passed, exitCode, outputPath, summary }) =>
+          `- ${callId}${ref ? `（${ref}）` : ''} [${tool}，${passed ? '通过' : '未通过'}${exitCode !== undefined ? `，exit=${exitCode}` : ''}]` +
+          (outputPath ? ` 完整输出：${outputPath}` : '') + (summary ? `；摘要：${summary}` : '')),
+      ] : []),
       task.reworkIds?.length ? '只修复以下问题及其直接回归，不扩展任务：\n' + JSON.stringify(task.issues.filter(issue => task.reworkIds.includes(issue.id))) : '',
       '短任务只提交最终报告，单纯确认收到补充不需要工具调用；有实际阶段成果或需裁决时使用 delegation_checkpoint，不使用 send_message。较长任务在调查转实现、自检结束或需要主控裁决时，用 delegation_checkpoint({requestReview:true,...}) 记录当前成果、剩余问题和下一步。evidence 必须是 1~8 个当前本次成功工具 callId 的字符串数组，不是对象、测试结果说明或 jobId；从实际工具调用复制支持结论的编号。错误反馈给出格式与本次可用编号，修正后再提交；连续三次证据错误将暂停 checkpoint，继续原任务并用 delegation_report 报告，不反复试错。主控核对不要求你另开代理或等待用户点击继续。记录不代表验收。读取用 read/grep/glob，read 参数使用 file_path；管理入口仅供主控。',
       '同类工具错误重复时按主控纠正继续。调用次数、运行时间和 Token 仅提醒或统计，不停止、不换代理；输出截断在原代理续接。使用已有产物和上下文完成任务，避免重复调查和重复执行。',
@@ -1673,7 +1688,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     const { fixes, criteria } = taskPromptScope(task)
     return [
       '你是独立的只读审查者，同时核对需求符合性和代码质量。不要修改文件、执行命令或继续委派；主控负责实际运行验证。',
-      `总目标：${plan.goal}`, `任务：${task.title}`, fixes ? `本次为原问题复审。前次执行报告：${task.reworkContext.reportPath}；从本次修复报告定位修改，只按需读取原问题与修改附近的实际交付物，不重新全面调查。` : task.instructions, `边界：${task.scope}`,
+      `总目标：${plan.goal}`, `任务：${task.title}`, fixes ? `本次为原问题复审。${previousReportLinks(task.reworkContext)}；从本次修复报告定位修改，只按需读取原问题与修改附近的实际交付物，不重新全面调查。` : task.instructions, `边界：${task.scope}`,
       `可修改范围（仅用于核查越界）：${task.writes.join('、') || '无'}`, `交付物：${task.outputs.join('、')}`,
       fixes ? '本次复查相关要求：' : '逐条验收要求：', ...criteria.map(item => `${item.id}（criterion=${item.criterion}）：${item.text}`),
       `执行报告文件：${task.execution.reportPath}。报告是待核实的主张，必须读实际交付物核对；不要全库漫游。`,
@@ -2068,10 +2083,11 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       startSupervision(task, task.startedAt, timeoutMinutes * 60_000)
       expectedRoutes.set(task.childId, { plan, task, handle, config: clone(resolved) })
       await save()
+      const notePaths = reviewer ? [] : await existingNotePaths(plan)
       handle.controller.signal.throwIfAborted()
       requireModelAuthorization(parent, selected, modelRole(task))
       const request = { parent, ...(plan.cwd ? { cwd: plan.cwd } : {}),
-        prompt: [{ type: 'text', text: reviewer ? auditPrompt(plan, owner) : workerPrompt(plan, task) }], agentOptions: clone(resolved),
+        prompt: [{ type: 'text', text: reviewer ? auditPrompt(plan, owner) : workerPrompt(plan, task, notePaths) }], agentOptions: clone(resolved),
         maxDepth: subagents.resolveMaxDepth?.() ?? 1 }
       handle.receipt = await subagents.startActivation({
         provider: 'spawn', childId: task.childId, label: task.title, delivery: task.protocolVersion >= 2 ? 'caller' : 'parent', signal: handle.controller.signal,
@@ -2776,11 +2792,33 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       if (activationBudget(plan, getConfig().maxActivations).remaining <= 0) {
         const message = pauseAtActivationLimit(plan); await save(); throw new Error(message)
       }
+      const extraFeedback = args.feedback !== undefined && (typeof args.feedback !== 'string' || args.feedback.trim())
+        ? requireText(args.feedback, '返工说明') : ''
       appendIssues(task, issues, 'coordinator')
       task.reworkIds = [...selected, ...task.issues.filter(issue => issue.attempt === task.attempts && issue.source === 'coordinator' && issue.status === 'open').map(issue => issue.id)].filter((id, i, all) => all.indexOf(id) === i)
-      const feedback = [task.reworkIds.length ? task.issues.filter(issue => task.reworkIds.includes(issue.id)).map(issue => `${issue.id}：${issue.finding}；证据：${issue.evidence.join('、')}`).join('\n') : requireText(args.feedback, '返工原因'),
-        ...inputs.map(input => '用户补充：' + input.text)].join('\n')
-      task.reworkContext = { fromAttempt: task.attempts, reportPath: task.execution?.reportPath ?? null, expanded: criteria.length > 0 }
+      const reworkIssues = task.issues.filter(issue => task.reworkIds.includes(issue.id))
+      const feedback = [
+        ...(reworkIssues.length ? [
+          ...reworkIssues.map(issue => `${issue.id}：${issue.finding}；证据：${issue.evidence.join('、')}`),
+          ...(extraFeedback ? ['主控补充指引：' + extraFeedback] : []),
+        ] : [requireText(args.feedback, '返工原因')]),
+        ...inputs.map(input => '用户补充：' + input.text),
+      ].join('\n')
+      const references = new Set(reworkIssues.flatMap(issue => issue.evidence))
+      const evidenceDetails = []
+      const seen = new Set()
+      for (const evidence of [...task.evidence, ...task.checks.map(check => check.result).filter(Boolean)]) {
+        const { callId, ref, tool, passed, exitCode, outputPath, summary, attempt } = evidence
+        if (attempt !== task.attempts || seen.has(callId) || !(references.has(callId) || references.has(ref))) continue
+        seen.add(callId)
+        evidenceDetails.push({ callId, ...(ref ? { ref } : {}), tool, passed,
+          ...(exitCode !== undefined ? { exitCode } : {}), ...(outputPath ? { outputPath } : {}),
+          ...(summary ? { summary: brief(summary, 500) } : {}) })
+        if (evidenceDetails.length === 8) break
+      }
+      task.reworkContext = { fromAttempt: task.attempts, reportPath: task.execution?.reportPath ?? null, expanded: criteria.length > 0,
+        auditReportPath: task.audit?.execution?.reportPath ?? null, archivePath: plan.archive?.summaryPath ?? null,
+        ...(evidenceDetails.length ? { evidenceDetails } : {}) }
       forwardInputs(plan, task, inputs, criteria, feedback)
       invalidateCompletion(plan)
       task.feedback = feedback; task.status = 'queued'; task.evidence = []; task.review = null
@@ -3237,27 +3275,53 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     return { operation: args.operation, directory, limit: 200, callId, passed: !result.isError && result.value?.exitCode === 0,
       exitCode: result.value?.exitCode ?? null, output: brief(textOf(result.content), 16000) }
   })
+  const noteKinds = ['task_plan', 'findings', 'progress']
+  function noteDirectorySegments(sessionId, requestId) {
+    const hash = value => createHash('sha256').update(String(value)).digest('hex')
+    return [path.basename(file) + '.notes', hash(sessionId), hash(requestId)]
+  }
+  async function assertNoteDirectory(directory) {
+    const info = await lstat(directory)
+    if (!info.isDirectory() || info.isSymbolicLink() || normalizedPath(await realpath(directory)) !== normalizedPath(directory)) throw new Error('准备记录目录不能包含链接或跳转')
+  }
+  async function existingNotePaths(plan) {
+    const requestId = plan.source?.messageId ?? plan.source?.text ?? noteRequests.get(plan.sessionId)
+    if (!requestId) return []
+    try {
+      let directory = await realpath(path.dirname(file))
+      for (const segment of noteDirectorySegments(plan.sessionId, requestId)) {
+        directory = path.join(directory, segment)
+        await assertNoteDirectory(directory)
+      }
+      const paths = []
+      for (const kind of noteKinds) {
+        const target = path.join(directory, kind + '.md')
+        const info = await lstat(target).catch(error => { if (error.code !== 'ENOENT') throw error })
+        if (info?.isFile() && !info.isSymbolicLink()) paths.push(target)
+      }
+      return paths
+    } catch { return [] }
+  }
+
   routeTool('delegation_note', '保存当前会话、本次需求的准备记录：task_plan、findings、progress。插件确定专用目录并返回路径；不接受业务路径，不占业务操作额度。content 替换该份记录，最多 64 KiB。', {
-    kind: { type: 'string', enum: ['task_plan', 'findings', 'progress'] }, content: string,
+    kind: { type: 'string', enum: noteKinds }, content: string,
   }, ['kind', 'content'], async (args, exec) => {
     if (Object.keys(args).some(key => !['kind', 'content'].includes(key))) throw new Error('记录参数只接受 kind 和 content，文件路径由插件确定')
-    if (!['task_plan', 'findings', 'progress'].includes(args.kind)) throw new Error('记录文件 kind 只能是 task_plan、findings 或 progress')
+    if (!noteKinds.includes(args.kind)) throw new Error('记录文件 kind 只能是 task_plan、findings 或 progress')
     if (typeof args.content !== 'string' || Buffer.byteLength(args.content, 'utf8') > 64 * 1024) throw new Error('记录内容必须是最多 64 KiB 的文字')
     const parent = own(exec), source = sourceOf(parent.id)
     if (!noteRequests.has(parent.id)) noteRequests.set(parent.id, randomUUID())
     const requestId = source?.messageId ?? source?.text ?? noteRequests.get(parent.id)
-    const hash = value => createHash('sha256').update(String(value)).digest('hex')
     await mkdir(path.dirname(file), { recursive: true })
     const base = await realpath(path.dirname(file))
-    const segments = [path.basename(file) + '.notes', hash(parent.id), hash(requestId)]
+    const segments = noteDirectorySegments(parent.id, requestId)
     const target = path.join(base, ...segments, args.kind + '.md')
     const write = (noteWrites.get(target) ?? Promise.resolve()).catch(() => {}).then(async () => {
       let directory = base
       for (const segment of segments) {
         directory = path.join(directory, segment)
         try { await mkdir(directory) } catch (error) { if (error.code !== 'EEXIST') throw error }
-        const info = await lstat(directory)
-        if (!info.isDirectory() || info.isSymbolicLink() || normalizedPath(await realpath(directory)) !== normalizedPath(directory)) throw new Error('准备记录目录不能包含链接或跳转')
+        await assertNoteDirectory(directory)
       }
       const existing = await lstat(target).catch(error => { if (error.code !== 'ENOENT') throw error })
       if (existing && (!existing.isFile() || existing.isSymbolicLink())) throw new Error('准备记录文件不能是链接或目录')
@@ -3281,6 +3345,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     start: { type: 'boolean', description: 'true 表示建计划后立即校验模型、权限与预算并派发；省略或 false 仅建立计划。' },
     decisionReason: { type: 'string', description: '有待关联消息时必填，即使只保存计划也必须提供。说明相对主控直接完成的委派收益与准备、汇报、验收开销，写清独立执行量、隔离或并行价值，不能只复述角色分工。非空，最多 500 字。无待关联消息时可先保存，但 start:true/run 前必须已有当前 delegate 判断。' }, tasks: array({ ...object({ id: string, title: string,
       instructions: { type: 'string', description: '明确目标、已定方案与已核实事实，区分必读和按需参考资料、用户硬要求和可调整建议；不把主控偏好升级为篇幅、格式或问题数量门槛。' }, scope: string,
+      contextFiles: { ...array(string), description: '可选的只读关联上下文文件路径（如 PRD、开发交接稿、接口契约或参考样板），避免将大段背景塞进 instructions 触碰 6000 字上限。' },
       outputs: { ...array(string), description: '交付文件；相对路径基于计划 directory，省略 directory 时基于父会话目录，不能只在 instructions 中说明子工程。' },
       writes: { ...array(string), description: '允许修改的路径；与 outputs 使用同一 directory。跨目录文件用绝对路径，只读任务传 []。' },
       dependsOn: array(string), complexity: { type: 'string', enum: ['routine', 'complex'], description: '只说明执行难度，不决定是否委派或执行模型。routine：方案明确，可沿既有材料执行；complex：仍有跨资料推理或设计取舍的未决难点。' },
