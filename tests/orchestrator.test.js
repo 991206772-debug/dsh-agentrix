@@ -2740,6 +2740,23 @@ test('cancelling a live review releases it once and never restarts it', async ()
   assert.equal(f.calls.length, 2)
 })
 
+test('rework clears the previous finish time when the next attempt starts', async () => {
+  const f = await fixture()
+  await f.plan([card('a')]); await f.execute('delegation_run')
+  await f.complete(0, { stopReason: 'completed', output: [] })
+  const { finishedAt } = f.snapshot().tasks[0]
+  assert.ok(Number.isFinite(finishedAt))
+  const proof = await f.execute('delegation_verify', { taskId: 'a', checkIndex: 0 })
+  await waitFor(() => Date.now() > finishedAt)
+  await f.execute('delegation_review', { taskId: 'a', verdict: 'rework', issues: [
+    { criterion: 0, severity: 'important', finding: '交付物缺少字段', evidence: [proof.callId] },
+  ] })
+  const task = f.snapshot().tasks[0]
+  assert.equal(task.status, 'running')
+  assert.ok(task.startedAt > finishedAt)
+  assert.equal(task.finishedAt, undefined)
+})
+
 test('routine rework closes findings only with fresh coordinator evidence', async () => {
   const f = await fixture()
   await f.plan([card('a')]); await f.execute('delegation_run')

@@ -48,7 +48,7 @@ function discipline(config) {
     '严格模式：工具任务一律委派，主控仅沟通、管理和验收；读文件/搜索/网页/命令由worker执行。',
     '纯文字直接答复；用delegation_plan({start:true,...})派发。管理检查用delegation_inspect，验收用delegation_verify，记录用delegation_note。',
   ] : [
-    'auto比较委派收益与准备、汇报、验收开销；小改/共享上下文优先direct，有独立执行量、隔离或并行价值才delegate；普通也可委派。',
+    'auto小活/开荒/强耦合/共享上下文默认direct；按岗拆/不重叠≠派；隔噪/真并行/独审/样板定独立执行量，委派收益≫冷启动准备汇报验收开销才delegate',
     '先读；auto未托管可直接做，delegation_decide记真实理由；委派用delegation_plan({start:true,...})。要求分必需/建议，合批。',
   ]), DISCIPLINE].join('\n')
 }

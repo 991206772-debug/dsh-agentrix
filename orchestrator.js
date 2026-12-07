@@ -2080,6 +2080,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       }
       task.startedAt = Date.now(); task.childId = randomUUID()
       delete task.release
+      delete task.finishedAt
       startSupervision(task, task.startedAt, timeoutMinutes * 60_000)
       expectedRoutes.set(task.childId, { plan, task, handle, config: clone(resolved) })
       await save()
@@ -3091,7 +3092,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
   })
   routeTool('delegation_decide', '主控确认消息关联：new 新需求、continue 继续、update 调整、question 提问。新需求/方案变化给出 direct/delegate 和理由；严格模式的工具任务必须 delegate，纯文字可直接答复。继续沿用原决定。auto/fixed 已有确认的委派计划时，update direct 仅记录主控当前独立工作，原执行者、计划委派依据和验收要求继续保留，不接管其写入范围；补充涉及原执行者时仍须 steer 或 acknowledge。恢复原计划使用其已确认的委派依据；缺失时可在 continue 中提供 mode:delegate 和具体 reason 修正。多条真实消息须逐条用 messageId 关联，全部处理后才自动接续。', {
     relation: { type: 'string', enum: ['new', 'continue', 'update', 'question'] }, messageId: string,
-    mode: { type: 'string', enum: ['direct', 'delegate'] }, reason: { type: 'string', description: '新需求或方案变化时说明已有上下文、委派收益与准备、汇报、验收开销的取舍，不能只复述角色分工；最多 500 字。继续和进度询问沿用原判断。' },
+    mode: { type: 'string', enum: ['direct', 'delegate'] }, reason: { type: 'string', description: '新需求或方案变化时说明已有上下文、委派收益与冷启动重读、准备、汇报、验收开销的取舍。auto 选 delegate 时写清前提或样板是否明确，以及具体收益（噪声隔离、真并行、独立视角或隔离权限、主对话上下文保护或批量执行）；写域不重叠或角色分工不足以说明理由。最多 500 字。继续和进度询问沿用原判断。' },
   }, [], recordDecision)
   routeTool('delegation_checkpoint', '长调查、阶段转换或阻塞时记录结论、下一步和本次成功工具证据。evidence 只能填写当前子任务本次执行成功工具的 callId 字符串数组，不填对象、测试说明或后台 jobId。需主控判断时用 requestReview:true。短任务直接交报告；阶段结论不能代替验收。', {
     phase: { type: 'string', enum: ['investigation', 'implementation', 'verification'] }, summary: string, nextStep: string,
@@ -3343,7 +3344,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     messageId: { ...string, description: '本会话真实用户消息编号；多条待关联消息时必填，不能伪造。' },
     directory: { type: 'string', description: '工程根目录，省略沿用父会话目录；子工程须显式指定，相对值基于父会话目录。统一用于相对 writes/outputs、子代理工作目录和主控检查；继续已有计划不能更换目录。' },
     start: { type: 'boolean', description: 'true 表示建计划后立即校验模型、权限与预算并派发；省略或 false 仅建立计划。' },
-    decisionReason: { type: 'string', description: '有待关联消息时必填，即使只保存计划也必须提供。说明相对主控直接完成的委派收益与准备、汇报、验收开销，写清独立执行量、隔离或并行价值，不能只复述角色分工。非空，最多 500 字。无待关联消息时可先保存，但 start:true/run 前必须已有当前 delegate 判断。' }, tasks: array({ ...object({ id: string, title: string,
+    decisionReason: { type: 'string', description: '有待关联消息时必填，即使只保存计划也必须提供。说明相对主控直接完成的委派收益与冷启动重读、准备、汇报、验收开销。auto 下写清前提或样板是否明确，以及具体收益（噪声隔离、真并行、独立视角或隔离权限、主对话上下文保护或批量执行）；写域不重叠、按岗位拆小活或复述角色分工都不足以说明理由。非空，最多 500 字。无待关联消息时可先保存，但 start:true/run 前必须已有当前 delegate 判断。' }, tasks: array({ ...object({ id: string, title: string,
       instructions: { type: 'string', description: '明确目标、已定方案与已核实事实，区分必读和按需参考资料、用户硬要求和可调整建议；不把主控偏好升级为篇幅、格式或问题数量门槛。' }, scope: string,
       contextFiles: { ...array(string), description: '可选的只读关联上下文文件路径（如 PRD、开发交接稿、接口契约或参考样板），避免将大段背景塞进 instructions 触碰 6000 字上限。' },
       outputs: { ...array(string), description: '交付文件；相对路径基于计划 directory，省略 directory 时基于父会话目录，不能只在 instructions 中说明子工程。' },
