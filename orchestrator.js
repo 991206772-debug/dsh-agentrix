@@ -1540,13 +1540,17 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     return isCurrentPlan(plan) && decisionCurrent(plan.sessionId) && plan.decision?.mode === 'delegate'
   }
   function decisionGuidance(sessionId) {
-    const pending = pendingMessages(sessionId), source = sourceOf(sessionId)
+    const pending = pendingMessages(sessionId), source = sourceOf(sessionId), multi = pending.length > 1
+    const decideShape = multi ? 'delegation_decide({messageId,relation,mode,reason})' : 'delegation_decide({relation,mode,reason})（单条消息可省略 messageId）'
+    const planShape = multi ? 'delegation_plan({messageId,relation,decisionReason,start:true,...})' : 'delegation_plan({relation,decisionReason,start:true,...})'
     return [
       source ? '当前需求已确认；请由主控判断新消息属于 new/continue/update/question，继续或提问沿用原决定，范围改变须更新实际方式和理由。'
         : '尚无已确认需求：首次确认实际需求用 relation:"new"，不能用 continue/update。',
-      pending.length ? '本会话待关联消息（仅事实，不代替主控判断）：' + JSON.stringify(pending.map(message => ({ messageId: message.messageId, text: brief(message.text, 180) }))) : '',
-      getConfig().mode === 'strict' ? '严格模式的工具任务必须选择 delegate；纯文字可直接答复，不为登记另开回合。逐条关联消息用 delegation_decide；新委派用 delegation_plan({messageId,relation,decisionReason,start:true,...}) 一次确认并派发。'
-        : '直接执行或逐条关联消息用 delegation_decide({messageId,relation,mode,reason})；新需求/方案变化由主控选择 direct/delegate 并填写真实取舍理由。新委派也可 delegation_plan({messageId,relation,decisionReason,start:true,...}) 一次确认并派发。多条消息逐条确认，不能默认选最后一条。',
+      pending.length ? '本会话待关联消息（仅事实，不代替主控判断）：' + (multi
+        ? JSON.stringify(pending.map(message => ({ messageId: message.messageId, text: brief(message.text, 180) })))
+        : JSON.stringify(brief(pending[0].text, 180))) : '',
+      getConfig().mode === 'strict' ? `严格模式的工具任务必须选择 delegate；纯文字可直接答复，不为登记另开回合。逐条关联消息用 delegation_decide；新委派用 ${planShape} 一次确认并派发。`
+        : `直接执行或关联消息用 ${decideShape}；新需求/方案变化由主控选择 direct/delegate 并填写真实取舍理由。新委派也可 ${planShape} 一次确认并派发。${multi ? '多条消息逐条确认，不能默认选最后一条。' : ''}`,
       '判断保存成功后继续当前需求，仅重试仍需执行且尚未成功的操作；若补充改变范围，按新范围执行。不要查插件源码或历史会话寻找原因，不新开分类代理，不要求用户确认。' + (getConfig().mode === 'strict' ? '主控准备只用 delegation_inspect/note。' : 'read/grep/glob、delegation_inspect/note 仍可准备。'),
     ].filter(Boolean).join('\n')
   }

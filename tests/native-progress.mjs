@@ -32,10 +32,10 @@ const runtime = new ToolRuntime(ctx)
 runtime.setExecutor(new NativeToolExecutor(ctx))
 const llm = new LlmRuntime(ctx)
 let finishTool, finishModel, modelCalls = 0
-runtime.register(defineTool({ name: 'read', description: 'Isolated pending tool', parameters: {},
+runtime.register(defineTool({ name: 'edit', description: 'Isolated pending edit tool', parameters: {},
   output: { schema: { type: 'object', additionalProperties: false, properties: { text: { type: 'string', required: true } } },
     render: (_args, value) => [{ type: 'text', text: value.text }] },
-  async execute() { await new Promise(resolve => { finishTool = resolve }); return { text: 'fixture content' } } }))
+  async execute() { await new Promise(resolve => { finishTool = resolve }); return { text: 'fixture updated' } } }))
 class Adapter extends LlmAdapter {
   async *stream() {
     modelCalls++
@@ -102,7 +102,7 @@ try {
   await until(() => live.changes >= 1, 'new input event')
   await call('delegation_decide', { relation: 'new', mode: 'direct', reason: '只读评审，不写代码。' })
   const beforeTool = live.changes
-  const tool = call('read')
+  const tool = call('edit')
   await until(() => finishTool && live.changes > beforeTool, 'native tool start')
   assert.equal((await state()).execution.activity.kind, 'tool')
   input('implement', '选择 B，开始实施', 2)
@@ -113,7 +113,7 @@ try {
   finishTool(); await tool
   assert.equal(toolContexts.length, 1, 'the successful native tool carries one registration reminder')
   assert.equal(toolContexts[0].source.kind, 'delegation-decision-recovery')
-  assert.match(toolContexts[0].content[0].text, /implement/)
+  assert.match(toolContexts[0].content[0].text, /选择 B，开始实施/)
   assert.equal((await state()).pendingMessages.length, 1, 'a reminder does not classify the message for the model')
   await call('delegation_decide', { relation: 'continue', reason: '开始修改并验证原方案。' })
   assert.equal((await state()).pendingMessages.length, 0)

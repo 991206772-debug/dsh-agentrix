@@ -534,29 +534,73 @@ test('auto returns a one-time registration reminder with the original tool resul
     assert.equal(h.call('pwsh', 'verify-without-registration'), undefined)
     assert.equal((await h.post('verify-without-registration', 'Verified fixture.js', false)).additionalContexts, undefined)
     await h.close(); h = await host(); await h.state('root')
-    assert.equal(h.call('read', 'read-after-reload'), undefined)
-    assert.equal((await h.post('read-after-reload', 'fixture content', false)).additionalContexts, undefined, 'reload preserves the reminder limit')
+    assert.equal(h.call('edit', 'edit-after-reload'), undefined)
+    assert.equal((await h.post('edit-after-reload', 'Updated fixture.js', false)).additionalContexts, undefined, 'reload preserves the reminder limit')
     h.turn('再补一项要求', 'supplement-28')
     assert.equal(h.call('read', 'read-new-supplement'), undefined)
-    assert.equal((await h.post('read-new-supplement', 'fixture content', false)).additionalContexts?.length, 1)
+    assert.equal((await h.post('read-new-supplement', 'fixture content', false)).additionalContexts, undefined, 'read-only discovery tools stay quiet in auto mode')
+    assert.equal(h.call('glob', 'glob-new-supplement'), undefined)
+    assert.equal((await h.post('glob-new-supplement', 'fixture.js', false)).additionalContexts, undefined)
+    assert.equal(h.call('grep', 'grep-new-supplement'), undefined)
+    assert.equal((await h.post('grep-new-supplement', 'match', false)).additionalContexts, undefined)
+    assert.equal(h.call('edit', 'edit-new-supplement'), undefined)
+    const afterSupplement = await h.post('edit-new-supplement', 'Updated fixture.js', false)
+    assert.equal(afterSupplement.additionalContexts?.length, 1)
+    assert.match(afterSupplement.additionalContexts[0].content[0].text, /supplement-28/)
   } finally { await h.close() }
 })
 
-test('auto registration reminders leave plain answers, worker calls, cancellation and off mode alone', async () => {
+test('auto registration reminders leave plain answers, read-only tools, worker calls, cancellation and off mode alone', async () => {
   delete process.env.DSH_DELEGATION_FIRST
   const h = await host(); await h.state(); h.turn('普通提问', 'question')
   try {
     await h.stopping()
     assert.equal(h.injections.length, 0)
-    h.call('read', 'worker-read', { id: 'worker' })
-    assert.equal((await h.post('worker-read', 'fixture content', false)).additionalContexts, undefined)
+    h.call('read', 'coordinator-read')
+    assert.equal((await h.post('coordinator-read', 'fixture content', false)).additionalContexts, undefined)
+    h.call('glob', 'coordinator-glob')
+    assert.equal((await h.post('coordinator-glob', 'index.js', false)).additionalContexts, undefined)
+    h.call('edit', 'worker-edit', { id: 'worker' })
+    assert.equal((await h.post('worker-edit', 'Updated fixture.js', false)).additionalContexts, undefined)
     const abort = new AbortController(); abort.abort()
-    h.call('read', 'cancelled-read', h.agent, {}, abort.signal)
-    assert.equal((await h.post('cancelled-read', 'fixture content', false)).additionalContexts, undefined)
+    h.call('edit', 'cancelled-edit', h.agent, {}, abort.signal)
+    assert.equal((await h.post('cancelled-edit', 'Updated fixture.js', false)).additionalContexts, undefined)
     assert.equal((await h.request('POST', { mode: 'off' })).status, 200)
-    h.call('read', 'off-read')
-    assert.equal((await h.post('off-read', 'fixture content', false)).additionalContexts, undefined)
+    h.call('edit', 'off-edit')
+    assert.equal((await h.post('off-edit', 'Updated fixture.js', false)).additionalContexts, undefined)
     assert.equal((await h.state()).pendingMessages.length, 1)
+  } finally { await h.close() }
+})
+
+test('single pending message guidance omits messageId while multi-message guidance keeps every messageId', async () => {
+  const h = await host(); await h.state()
+  const sections = []
+  h.agent.ctx = {
+    tools: { restrict() { return () => {} } },
+    systemPrompt: { section(value) { sections.push(value); return () => {} } },
+  }
+  try {
+    h.emit('agent/created', { agent: h.agent })
+    h.turn('继续收尾验收', '41f98b67-cb04-4ab2-bad3-3d5f2c6ae96a')
+    const singlePrompt = sections.map(section => section.text()).join('\n')
+    assert.match(singlePrompt, /待关联用户消息.*继续收尾验收/)
+    assert.match(singlePrompt, /可省略 messageId/)
+    assert.doesNotMatch(singlePrompt, /41f98b67-cb04-4ab2-bad3-3d5f2c6ae96a/)
+    assert.equal(h.call('edit', 'single-edit'), undefined)
+    const reminder = await h.post('single-edit', 'Updated fixture.js', false)
+    assert.equal(reminder.additionalContexts?.length, 1)
+    const reminderText = reminder.additionalContexts[0].content[0].text
+    assert.match(reminderText, /继续收尾验收/)
+    assert.match(reminderText, /单条消息可省略 messageId/)
+    assert.doesNotMatch(reminderText, /41f98b67-cb04-4ab2-bad3-3d5f2c6ae96a/)
+    await h.definitions.get('delegation_decide').execute({ relation: 'new', mode: 'direct', reason: '单条消息省略 messageId 也可正常绑定。' }, { agent: h.agent })
+    assert.equal((await h.state()).pendingMessages.length, 0)
+    assert.equal((await h.state()).source.messageId, '41f98b67-cb04-4ab2-bad3-3d5f2c6ae96a')
+
+    h.turn('第一条补充', 'msg-multi-1')
+    h.turn('第二条补充', 'msg-multi-2')
+    const multiPrompt = sections.map(section => section.text()).join('\n')
+    assert.match(multiPrompt, /msg-multi-1[\s\S]*msg-multi-2/)
   } finally { await h.close() }
 })
 
@@ -677,7 +721,8 @@ test('the first missing-decision denial immediately guides the same coordinator 
     assert.match(denial, /未执行/)
     const message = result.additionalContexts[0]
     assert.equal(message.source.kind, 'delegation-decision-recovery')
-    assert.match(message.content[0].text, /pdf-request/)
+    assert.match(message.content[0].text, /将当前文档转为 PDF/)
+    assert.match(message.content[0].text, /单条消息可省略 messageId/)
     assert.match(message.content[0].text, /尚无已确认需求.*new/s)
     assert.match(message.content[0].text, /目录|路径/)
     assert.equal((await h.state()).decision, null, 'the plugin cannot fabricate a direct decision')

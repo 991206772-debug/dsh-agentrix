@@ -608,7 +608,7 @@ export function apply(ctx) {
   const offDecisionRecovery = ctx.on('tools/post-execute', async (exec, result, next) => {
     const decision = await next()
     const denied = missingDecisionCalls.delete(exec) && result.isError
-    const reminder = current.mode === 'auto' && result.isError === false && !exec.name.startsWith('delegation_') && roleOf(exec)?.worker === false
+    const reminder = current.mode === 'auto' && result.isError === false && current.gatedTools.includes(exec.name) && roleOf(exec)?.worker === false
     if ((!denied && !reminder) || decision.kind !== 'accept' || !current.enabled || exec.signal?.aborted) return decision
     try {
       await ready
@@ -1243,7 +1243,13 @@ export function apply(ctx) {
       const unresolved = failures.length ? '尚未成功修改：' + failures.map(item => `${item.target || item.tool}（${item.reason}）`).join('；') : ''
       const decision = orchestration.decisionFor(agentId)
       const messages = orchestration.pendingMessages(agentId)
-      const pending = messages.length && !summary ? '待关联用户消息（仅事实，尚未归属需求）：' + messages.map(message => message.messageId + '：' + message.text.slice(0, 180)).join('；') + '。新委派用 delegation_plan({relation,decisionReason,start:true,...}) 同时关联并派发；' + (current.mode === 'strict' ? '多条消息分别关联用 delegation_decide，工具任务必须 delegate，纯文字直接答复。' : '直接执行或多条消息分别关联才用 delegation_decide，不能按字数猜测。') : ''
+      const pending = messages.length && !summary ? '待关联用户消息（仅事实，尚未归属需求）：' + (
+        messages.length === 1
+          ? messages[0].text.slice(0, 180) + '。' + (current.mode === 'strict'
+            ? '新委派用 delegation_plan({relation,decisionReason,start:true,...}) 同时关联并派发；工具任务必须 delegate，纯文字直接答复。'
+            : '单条消息直接执行用 delegation_decide({relation,mode,reason})（可省略 messageId）；新委派用 delegation_plan({relation,decisionReason,start:true,...}) 同时关联并派发，不能按字数猜测。')
+          : messages.map(message => message.messageId + '：' + message.text.slice(0, 180)).join('；') + '。新委派用 delegation_plan({relation,decisionReason,start:true,...}) 同时关联并派发；' + (current.mode === 'strict' ? '多条消息分别关联用 delegation_decide，工具任务必须 delegate，纯文字直接答复。' : '直接执行或多条消息分别关联才用 delegation_decide，不能按字数猜测。')
+      ) : ''
       const choice = orchestration.decisionCurrent(agentId) ? '主控当前阶段已记录执行方式：' + decision.mode + '。已确认的原委派计划继续监督验收，不因当前阶段 direct 而取消或接管；范围未变无需重复记录。'
         : current.mode === 'auto' ? '当前消息关系或判断尚未登记；auto 普通操作仍可直接执行，请在原有步骤中先用 delegation_decide 登记消息用途和真实理由，不要沿用不再适用的旧说明。纯文字问答不为登记额外续跑。委派用 delegation_plan({relation,decisionReason,start:true,...})，无需单独 decide/run。'
           : current.mode === 'strict' ? '严格模式下工具任务必须委派，旧 direct 记录仅供历史参考。新委派用 delegation_plan({relation,decisionReason,start:true,...})；纯文字直接答复，不为登记额外续跑。'
