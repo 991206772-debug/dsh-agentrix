@@ -234,6 +234,18 @@ function strings(value, name, allowEmpty = false) {
   if (!Array.isArray(value) || value.length > 20 || (!allowEmpty && value.length === 0)) throw new Error(`${name} 必须是${allowEmpty ? '可为空的' : '非空的'}数组，最多 20 项`)
   return value.map(item => requireText(item, name, 1000))
 }
+function readValidated(issues, location, read, fallback) {
+  try { return { value: read(), valid: true } }
+  catch (error) {
+    issues.push({ location, message: messageOf(error) })
+    return { value: fallback, valid: false }
+  }
+}
+function planValidationError(issues) {
+  if (issues.length === 1) return new Error(issues[0].message)
+  return new Error('任务计划校验未通过，共 ' + issues.length + ' 项问题；请一次修正后重试：\n' +
+    issues.map((issue, index) => `${index + 1}. ${issue.location ? issue.location + '：' : ''}${issue.message}`).join('\n'))
+}
 function validateIssues(value, task) {
   if (!Array.isArray(value) || value.length > 20) throw new Error('issues 必须是最多 20 项的问题数组')
   return value.map(issue => {
@@ -254,49 +266,106 @@ function appendIssues(task, issues, source) {
 }
 function validatePlan(args, stored = false) {
   if (!stored && JSON.stringify(args).length > 64 * 1024) throw new Error('任务计划超过 64 KiB，请缩小任务说明和输入范围')
-  const goal = requireText(args.goal, '目标')
-  if (!Array.isArray(args.tasks) || args.tasks.length === 0 || args.tasks.length > MAX_TASKS) throw new Error(`计划需要 1~${MAX_TASKS} 个任务`)
-  const tasks = args.tasks.map(input => {
-    const id = requireText(input.id, '任务编号', 64)
-    if (!/^[\w-]+$/.test(id)) throw new Error('任务编号只能包含字母、数字、下划线和短横线')
-    if (!['routine', 'complex'].includes(input.complexity)) throw new Error('complexity 只能是 routine 或 complex')
-    if (input.reviewPolicy !== undefined && !['coordinator', 'independent'].includes(input.reviewPolicy)) throw new Error('reviewPolicy 只能是 coordinator 或 independent')
-    if (input.reviewPolicy === undefined && input.reviewReason !== undefined) throw new Error('审查依据必须同时提供 reviewPolicy')
-    const review = input.reviewPolicy === undefined ? {} : { reviewPolicy: input.reviewPolicy,
-      reviewReason: requireText(input.reviewReason, '审查依据', 1000) }
-    if (!Array.isArray(input.checks) || !input.checks.length || input.checks.length > 4) throw new Error('每个任务需要 1~4 个主控验证步骤')
-    const checks = input.checks.map(check => {
-      if (!CHECK_TOOLS.includes(check.tool)) throw new Error(`验证工具只能是 ${CHECK_TOOLS.join(' / ')}`)
-      if (!check.arguments || typeof check.arguments !== 'object' || Array.isArray(check.arguments) || JSON.stringify(check.arguments).length > 8000) throw new Error('验证工具 arguments 必须是 JSON 对象，最多 8000 字')
-      return { tool: check.tool, arguments: clone(check.arguments), result: null }
-    })
-    const contextFiles = input.contextFiles === undefined ? [] : strings(input.contextFiles, '关联参考文件', true)
-    return { id, title: requireText(input.title, '任务标题', 160), instructions: requireText(input.instructions, '任务说明'),
-      ...(contextFiles.length ? { contextFiles } : {}),
-      scope: requireText(input.scope, '边界'), outputs: strings(input.outputs, '交付物'), writes: strings(input.writes, '可修改路径', true),
-      dependsOn: strings(input.dependsOn ?? [], '依赖', true), complexity: input.complexity, ...review,
-      complexityReason: input.complexityReason == null ? null : requireText(input.complexityReason, '档位依据', 1000), modelRoute: null,
-      criteria: strings(input.criteria, '验收标准'),
+  const issues = []
+  const goal = readValidated(issues, 'goal', () => requireText(args.goal, '目标'), '').value
+  if (!Array.isArray(args.tasks) || args.tasks.length === 0 || args.tasks.length > MAX_TASKS) {
+    issues.push({ location: 'tasks', message: `计划需要 1~${MAX_TASKS} 个任务` })
+    if (!Array.isArray(args.tasks)) throw planValidationError(issues)
+  }
+  const taskReady = [], idReady = []
+  const tasks = args.tasks.map((input, index) => {
+    const base = `tasks[${index}]`
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      issues.push({ location: base, message: '任务必须是对象' })
+      taskReady[index] = false; idReady[index] = false
+      return { id: `task-${index + 1}`, title: '', instructions: '', scope: '', outputs: [], writes: [], dependsOn: [],
+        complexity: null, criteria: [], checks: [], status: 'queued', attempts: 0, execution: null, issues: [], reworkIds: [],
+        report: '', error: null, feedback: '', evidence: [], review: null, childId: null, model: null, progress: null }
+    }
+    const idResult = readValidated(issues, base + '.id', () => requireText(input.id, '任务编号', 64), '')
+    const idValid = idResult.valid && /^[\w-]+$/.test(idResult.value)
+    if (idResult.valid && !idValid) issues.push({ location: base + '.id', message: '任务编号只能包含字母、数字、下划线和短横线' })
+    const id = idValid ? idResult.value : `task-${index + 1}`
+    const label = `${base}(${id})`
+    const title = readValidated(issues, label + '.title', () => requireText(input.title, '任务标题', 160), '')
+    const instructions = readValidated(issues, label + '.instructions', () => requireText(input.instructions, '任务说明'), '')
+    const scope = readValidated(issues, label + '.scope', () => requireText(input.scope, '边界'), '')
+    const contextFiles = input.contextFiles === undefined ? { value: [], valid: true }
+      : readValidated(issues, label + '.contextFiles', () => strings(input.contextFiles, '关联参考文件', true), [])
+    const outputs = readValidated(issues, label + '.outputs', () => strings(input.outputs, '交付物'), [])
+    const writes = readValidated(issues, label + '.writes', () => strings(input.writes, '可修改路径', true), [])
+    const dependsOn = readValidated(issues, label + '.dependsOn', () => strings(input.dependsOn ?? [], '依赖', true), [])
+    const criteria = readValidated(issues, label + '.criteria', () => strings(input.criteria, '验收标准'), [])
+    let complexity = null
+    if (!['routine', 'complex'].includes(input.complexity)) issues.push({ location: label + '.complexity', message: 'complexity 只能是 routine 或 complex' })
+    else complexity = input.complexity
+    let review = {}
+    if (input.reviewPolicy === undefined) {
+      if (input.reviewReason !== undefined) issues.push({ location: label + '.reviewReason', message: '审查依据必须同时提供 reviewPolicy' })
+    } else {
+      const policyValid = ['coordinator', 'independent'].includes(input.reviewPolicy)
+      if (!policyValid) issues.push({ location: label + '.reviewPolicy', message: 'reviewPolicy 只能是 coordinator 或 independent' })
+      const reason = readValidated(issues, label + '.reviewReason', () => requireText(input.reviewReason, '审查依据', 1000), '')
+      if (policyValid && reason.valid) review = { reviewPolicy: input.reviewPolicy, reviewReason: reason.value }
+    }
+    const complexityReason = input.complexityReason == null ? { value: null, valid: true }
+      : readValidated(issues, label + '.complexityReason', () => requireText(input.complexityReason, '档位依据', 1000), null)
+    let checksValid = true
+    if (!Array.isArray(input.checks) || !input.checks.length || input.checks.length > 4) {
+      issues.push({ location: label + '.checks', message: '每个任务需要 1~4 个主控验证步骤' })
+      checksValid = false
+    }
+    const checks = Array.isArray(input.checks) ? input.checks.map((check, checkIndex) => {
+      const checkLabel = label + `.checks[${checkIndex}]`
+      if (!check || typeof check !== 'object' || Array.isArray(check)) {
+        issues.push({ location: checkLabel, message: '验证步骤必须是包含 tool 和 arguments 的对象' })
+        checksValid = false
+        return { tool: '', arguments: {}, result: null }
+      }
+      const toolValid = CHECK_TOOLS.includes(check.tool)
+      if (!toolValid) issues.push({ location: checkLabel + '.tool', message: `验证工具只能是 ${CHECK_TOOLS.join(' / ')}` })
+      const argumentsValid = Boolean(check.arguments) && typeof check.arguments === 'object' && !Array.isArray(check.arguments) &&
+        JSON.stringify(check.arguments).length <= 8000
+      if (!argumentsValid) issues.push({ location: checkLabel + '.arguments', message: '验证工具 arguments 必须是 JSON 对象，最多 8000 字' })
+      if (!toolValid || !argumentsValid) checksValid = false
+      return { tool: toolValid ? check.tool : '', arguments: argumentsValid ? clone(check.arguments) : {}, result: null }
+    }) : []
+    taskReady[index] = idValid && criteria.valid && checksValid
+    idReady[index] = idValid
+    return { id, title: title.value, instructions: instructions.value, ...(contextFiles.value.length ? { contextFiles: contextFiles.value } : {}),
+      scope: scope.value, outputs: outputs.value, writes: writes.value, dependsOn: dependsOn.value, complexity, ...review,
+      complexityReason: complexityReason.value, modelRoute: null, criteria: criteria.value,
       ...(input.acceptance !== undefined ? { acceptance: input.acceptance } : {}),
-      ...(input.requirementIds !== undefined ? { requirementIds: input.requirementIds } : {}),
-      checks, status: 'queued', attempts: 0,
+      ...(input.requirementIds !== undefined ? { requirementIds: input.requirementIds } : {}), checks, status: 'queued', attempts: 0,
       protocolVersion: 2, execution: null, issues: [], reworkIds: [], report: '', error: null, feedback: '', evidence: [], review: null, childId: null, model: null, progress: null }
   })
-  const ids = new Set(tasks.map(task => task.id))
-  if (ids.size !== tasks.length) throw new Error('任务编号重复')
-  const visited = new Set(), stack = new Set()
-  const visit = task => {
-    if (stack.has(task.id)) throw new Error('任务依赖存在循环')
-    if (visited.has(task.id)) return
-    stack.add(task.id)
-    for (const id of task.dependsOn) {
-      if (!ids.has(id)) throw new Error(`依赖 ${id} 不存在`)
-      visit(tasks.find(item => item.id === id))
+  const ids = new Set(tasks.filter((_, index) => idReady[index]).map(task => task.id))
+  const duplicateIds = [...ids].filter(id => tasks.filter((task, index) => idReady[index] && task.id === id).length > 1)
+  if (duplicateIds.length) issues.push({ location: 'tasks.id(' + duplicateIds.join('、') + ')', message: '任务编号重复' })
+  for (const [index, task] of tasks.entries()) {
+    if (!idReady[index]) continue
+    for (const dependency of task.dependsOn) if (!ids.has(dependency)) {
+      issues.push({ location: `tasks[${index}](${task.id}).dependsOn`, message: `依赖 ${dependency} 不存在` })
     }
-    stack.delete(task.id); visited.add(task.id)
   }
-  tasks.forEach(visit)
-  return { goal, ...normalizeRequirements(args.requirements, tasks) }
+  if (!duplicateIds.length) {
+    const byId = new Map(tasks.filter((_, index) => idReady[index]).map(task => [task.id, task]))
+    const visited = new Set(), stack = new Set()
+    const visit = task => {
+      if (stack.has(task.id)) throw new Error('任务依赖存在循环')
+      if (visited.has(task.id)) return
+      stack.add(task.id)
+      for (const dependency of task.dependsOn) if (byId.has(dependency)) visit(byId.get(dependency))
+      stack.delete(task.id); visited.add(task.id)
+    }
+    try { for (const task of byId.values()) visit(task) }
+    catch (error) { issues.push({ location: 'tasks.dependsOn', message: messageOf(error) }) }
+  }
+  let normalized = { tasks }
+  try { normalized = normalizeRequirements(args.requirements, tasks, issues, taskReady) }
+  catch (error) { issues.push({ location: 'requirements', message: messageOf(error) }) }
+  if (issues.length) throw planValidationError(issues)
+  return { goal, ...normalized }
 }
 
 function absolutePath(value, cwd = process.cwd()) {
@@ -1064,7 +1133,10 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     const plan = plans.get(agent.id)
     if (plan?.delivery) await publishDelivery(plan, agent, signal)
     if (!plan || !(plan.protocolVersion >= 2) || !isCurrentPlan(plan) || plan.wakeSuppressed || plan.cancelled && plan.completion) { truncatedOutputs.delete(agent.id); return }
-    if (pendingMessages(agent.id).length && await recoverDecision(agent.id)) {
+    // Do not wake a coordinator with a registration reminder while its children are
+    // still running; the supplement remains visible through the normal status flow.
+    if (!targetsOf(plan).some(task => LIVE.includes(task.status)) && pendingMessages(agent.id).length &&
+      await recoverDecision(agent.id)) {
       agent.inject(runtimeMessage(plan, decisionGuidance(agent.id), 'delegation-decision-recovery'))
       return
     }
@@ -1462,7 +1534,8 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
         validatePlan(plan, true)
         if (typeof plan.sessionId !== 'string' || !plan.tasks.every(task => STATUSES.includes(task.status))) throw new Error('任务文件状态无效')
         plan.autoDispatch = false
-        plan.dispatchWait ??= null
+        // A wait recorded before reload described a process that no longer exists in this host.
+        plan.dispatchWait = null
         activationBudget(plan, getConfig().maxActivations)
         plan.routingWarnings ??= routeWarnings(plan.routing, plan.tasks)
         if (!plan.archive) remember(plan, 'plan.imported', '从已有任务快照首次建档；更早的执行过程未记录')
@@ -2165,7 +2238,10 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       const setWait = (plan, reason, message, details = {}) => {
         const next = { reason, message, ...details, at: plan.dispatchWait?.at ?? Date.now() }
         const previous = plan.dispatchWait
-        if (previous?.reason === next.reason && previous?.message === next.message && previous?.active === next.active && previous?.limit === next.limit) return
+        const sameDetails = JSON.stringify(previous?.conflictPaths ?? []) === JSON.stringify(next.conflictPaths ?? [])
+        if (previous?.reason === next.reason && previous?.message === next.message && previous?.active === next.active &&
+          previous?.limit === next.limit && previous?.taskId === next.taskId && previous?.taskTitle === next.taskTitle &&
+          previous?.ownerSessionId === next.ownerSessionId && previous?.planStatus === next.planStatus && sameDetails) return
         plan.dispatchWait = next
         remember(plan, 'plan.waiting', message)
         waitChanged = true
@@ -2194,12 +2270,23 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
             waitChanged = true
             break
           }
-          const active = [...plans.values()].flatMap(other => other.tasks.filter(item => [...LIVE, 'review'].includes(item.status))
-            .map(item => ({ item, cwd: other.cwd })))
+          // A persisted review task is evidence awaiting coordination, not an active writer. Keep the
+          // same-plan review reservation so verification cannot race another writer, but never let a
+          // finished or interrupted plan from another session reserve its old write paths.
+          const active = [...plans.values()].flatMap(other => other.tasks
+            .filter(item => LIVE.includes(item.status) || live.has(targetKey(other, item)) ||
+              other === plan && !plan.completion && item.status === 'review')
+            .map(item => ({ item, cwd: other.cwd, plan: other })))
           let blocker
+          let conflictPaths = []
           try {
             const scopes = task.writes.map(value => writeScope(value, plan.cwd))
-            blocker = active.find(({ item, cwd }) => scopes.some(scope => item.writes.some(value => overlapScopes(scope, writeScope(value, cwd)))))?.item
+            blocker = active.find(({ item, cwd }) => {
+              const overlaps = item.writes.filter(value => scopes.some(scope => overlapScopes(scope, writeScope(value, cwd))))
+              if (!overlaps.length) return false
+              conflictPaths = [...new Set(overlaps)]
+              return true
+            })
           } catch (error) {
             task.status = 'blocked'; task.error = '无法确认任务写入路径：' + messageOf(error)
             remember(plan, 'task.blocked', task.error, task)
@@ -2207,7 +2294,16 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
             continue
           }
           if (blocker) {
-            setWait(plan, 'write-conflict', `正在等待写入冲突任务结束：${blocker.title}`, { taskId: blocker.id })
+            const blockerStatus = planStatus(blocker.plan)
+            setWait(plan, 'write-conflict',
+              `正在等待写入冲突任务结束：${blocker.item.title}（任务 ${blocker.item.id}，会话 ${blocker.plan.sessionId}，状态 ${blockerStatus}）；冲突路径：${conflictPaths.join('、') || '未记录'}`,
+              {
+                taskId: blocker.item.id,
+                taskTitle: blocker.item.title,
+                ownerSessionId: blocker.plan.sessionId,
+                planStatus: blockerStatus,
+                conflictPaths,
+              })
             continue
           }
           clearWait(plan)
@@ -3565,6 +3661,18 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       if (args.taskId || args.checkIndex !== undefined) throw new Error('请先调用 delegation_plan 创建任务计划，消息关联可直接查看 delegation_status({})')
       if (args.offset !== undefined || args.limit !== undefined) throw new Error('offset 和 limit 必须与 checkIndex 一起使用')
       return { plan: null, storageError }
+    }
+    const dispatchWait = plan.dispatchWait
+    if (args.taskId && !plan.tasks.some(task => task.id === args.taskId) &&
+      args.checkIndex === undefined && args.offset === undefined && args.limit === undefined &&
+      dispatchWait?.reason === 'write-conflict' && dispatchWait.taskId === args.taskId) {
+      return { status: planStatus(plan), writeConflict: {
+        ownerSessionId: dispatchWait.ownerSessionId ?? null,
+        taskId: dispatchWait.taskId,
+        planStatus: dispatchWait.planStatus ?? null,
+        conflictPaths: Array.isArray(dispatchWait.conflictPaths) ? [...dispatchWait.conflictPaths] : [],
+        crossSession: Boolean(dispatchWait.ownerSessionId && dispatchWait.ownerSessionId !== plan.sessionId),
+      }, coordinationIssue: clone(plan.coordinationIssue ?? null), storageError }
     }
     if (args.checkIndex !== undefined) {
       if (!args.taskId || args.detail !== 'full') throw new Error('读取验证输出必须指定 taskId 和 detail:full')

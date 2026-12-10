@@ -82,6 +82,21 @@ test('a supplement extends the original requirement ledger and preserves accepta
   assert.equal((await f.execute('delegation_status')).context.requirements.items.length, 2)
 })
 
+test('a short supplement does not force a registration recovery turn while the plan is active', async () => {
+  const f = await fixture()
+  await f.plan([card('a')])
+  await f.execute('delegation_run')
+  f.emit('session/event', f.parent, { type: 'user/message', data: { id: 'short-supplement', source: { kind: 'user' },
+    content: [{ type: 'text', text: '补充一下' }] } })
+  const waiting = f.endTurn()
+  await tick()
+  assert.equal(f.parent.injected.some(message => message.source?.kind === 'delegation-decision-recovery'), false)
+  await f.report(0, { status: 'DONE', summary: '原任务已执行', report: '等待主控核对补充和交付物。' })
+  f.pending[0].resolve({ stopReason: 'completed', output: [] })
+  await waiting
+  await waitFor(() => f.snapshot().tasks[0].status === 'review')
+})
+
 test('original requirements need their own bound evidence before the request receipt is verified', async () => {
   const f = await fixture()
   await writeFile(path.join(f.directory, 'result.txt'), 'verified document')
@@ -4075,6 +4090,78 @@ test('an unrelated historical session awaiting review does not block a wildcard 
   assert.equal(plans.find(plan => plan.sessionId === 'current-session').dispatchWait, null)
   assert.equal(f.calls.length, 2)
 })
+test('historical review and interrupted sessions do not reserve write paths across sessions', async () => {
+  const f = await fixture()
+  const historicalReview = { ...f.parent, id: 'historical-review', injected: [] }
+  const interrupted = { ...f.parent, id: 'historical-interrupted', injected: [] }
+  const extra = new Map([[historicalReview.id, historicalReview], [interrupted.id, interrupted]])
+  const service = f.ctx.get.bind(f.ctx)
+  f.ctx.get = name => name === 'agents'
+    ? { get: id => extra.get(id) ?? service(name).get(id), list: () => [...service(name).list(), ...extra.values()] }
+    : service(name)
+
+  await f.plan([card('review-holder', { writes: ['shared.txt'] })], historicalReview)
+  await f.execute('delegation_run', {}, historicalReview)
+  await f.report(0, { status: 'DONE', summary: '历史任务已返回', report: '交付物等待历史会话验收。' })
+  f.pending[0].resolve({ stopReason: 'completed', output: [] })
+  await waitFor(() => f.snapshot(historicalReview.id)?.tasks[0].status === 'review')
+  await f.plan([card('interrupted-holder', { writes: ['interrupted.txt'] })], interrupted)
+  await f.execute('delegation_run', {}, interrupted)
+  await f.reload(async file => {
+    const stored = JSON.parse(await readFile(file, 'utf8'))
+    const reviewPlan = stored.plans.find(plan => plan.sessionId === historicalReview.id)
+    const interruptedPlan = stored.plans.find(plan => plan.sessionId === interrupted.id)
+    reviewPlan.completion = { id: 'historical-blocked-receipt', outcome: 'blocked', reason: '宿主中断后未继续', scope: 'plan', at: Date.now() }
+    reviewPlan.dispatchWait = { reason: 'write-conflict', message: '旧宿主残留的写入等待', taskId: 'component',
+      ownerSessionId: 'dead-session', planStatus: 'running', conflictPaths: ['shared.txt'] }
+    interruptedPlan.tasks[0].writes = ['shared.txt']
+    await writeFile(file, JSON.stringify(stored))
+  })
+
+  assert.equal(f.snapshot(historicalReview.id).tasks[0].status, 'review')
+  assert.equal(f.snapshot(historicalReview.id).completion.outcome, 'blocked')
+  assert.equal(f.snapshot(historicalReview.id).dispatchWait, null)
+  assert.equal(f.snapshot(interrupted.id).tasks[0].status, 'blocked')
+  await f.plan([card('current-writer', { writes: ['shared.txt'] })], f.parent)
+  await f.execute('delegation_run', {}, f.parent)
+  const current = f.snapshot(f.parent.id)
+  assert.equal(current.tasks[0].status, 'running')
+  assert.equal(current.dispatchWait, null)
+  assert.equal(f.calls.length, 3)
+})
+test('active write conflicts expose their owner and remain inspectable from the waiting session', async () => {
+  const f = await fixture()
+  const other = { ...f.parent, id: 'write-waiter', injected: [] }
+  const service = f.ctx.get.bind(f.ctx)
+  f.ctx.get = name => name === 'agents'
+    ? { get: id => id === other.id ? other : service(name).get(id), list: () => [...service(name).list(), other] }
+    : service(name)
+
+  await f.plan([card('holder', { writes: ['shared.txt'] })])
+  await f.execute('delegation_run')
+  await f.plan([card('queued', { writes: ['shared.txt'] })], other)
+  await f.execute('delegation_run', {}, other)
+
+  const wait = f.snapshot(other.id).dispatchWait
+  assert.equal(wait.reason, 'write-conflict')
+  assert.equal(wait.taskId, 'holder')
+  assert.equal(wait.taskTitle, 'holder')
+  assert.equal(wait.ownerSessionId, f.parent.id)
+  assert.equal(wait.planStatus, 'running')
+  assert.deepEqual(wait.conflictPaths, ['shared.txt'])
+  assert.match(wait.message, /holder.*parent.*running.*shared\.txt/)
+  const inspected = await f.execute('delegation_status', { taskId: 'holder' }, other)
+  assert.deepEqual(inspected.writeConflict, {
+    ownerSessionId: f.parent.id,
+    taskId: 'holder',
+    planStatus: 'running',
+    conflictPaths: ['shared.txt'],
+    crossSession: true,
+  })
+  assert.equal(inspected.task, undefined)
+  assert.equal(inspected.plan, undefined)
+  assert.doesNotMatch(JSON.stringify(inspected), /检查指定文件|实际交付物/)
+})
 test('explicit cancellation clears write waits and historical cancelled waits stay hidden after reload', async () => {
   const f = await fixture()
   await f.plan([card('a', { writes: ['src'] }), card('b', { writes: ['src/file.js'] })])
@@ -4671,6 +4758,37 @@ test('task cards reject missing live-tool required arguments before any worker i
   await f.plan([card('a', { checks: [{ tool: 'read', arguments: { file_path: 'result.txt' } }] })])
   await f.execute('delegation_run')
   assert.equal(f.pending.length, 1)
+})
+
+test('one plan validation response lists every independently fixable task and requirement error', async () => {
+  const f = await fixture()
+  const tooManyOutputs = Array.from({ length: 21 }, (_, index) => `output-${index}.txt`)
+  const tasks = [
+    card('outputs', { outputs: tooManyOutputs }),
+    card('requirements', { criteria: ['资料检索', '真实改写'], requirementIds: ['R1'] }),
+    card('evidence', {
+      criteria: ['真实改写'], requirementIds: ['R2'],
+      acceptance: [{ criterionId: 'C1', evidence: 'execution', checks: [0] }],
+      checks: [{ tool: 'read', arguments: { path: 'result.txt' } }],
+    }),
+  ]
+  await assert.rejects(f.execute('delegation_plan', {
+    goal: '一次修正全部计划校验问题', decisionReason: '执行者实现，主控逐项验证。',
+    requirements: [
+      { id: 'R1', text: '资料检索', evidence: 'static' },
+      { id: 'R2', text: '真实改写', evidence: 'static' },
+    ],
+    tasks,
+  }), error => {
+    const lines = error.message.match(/^\d+\. /gm) ?? []
+    assert.ok(lines.length >= 3, error.message)
+    assert.match(error.message, /tasks\[0\].*outputs.*最多 20 项/s)
+    assert.match(error.message, /tasks\[1\].*requirementIds/s)
+    assert.match(error.message, /tasks\[2\].*execution 实际执行证据/s)
+    return true
+  })
+  assert.equal(f.snapshot(), undefined)
+  assert.equal(f.pending.length, 0)
 })
 
 test('one invalid plan reports decision and all live check parameter errors without saving or dispatching', async () => {
