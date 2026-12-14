@@ -33,7 +33,8 @@ export function buildCompletion(plan, reason = null) {
   return { id: randomUUID(), at: Date.now(), outcome, scope: 'plan', coverage: requirementCoverage(plan), accepted: accepted.length, total: plan.tasks.length,
     ...(plan.cancelled && plan.cancellation?.cleanup ? { cleanup: structuredClone(plan.cancellation.cleanup) } : {}),
     ...(reason ? { reason } : {}),
-    deliverables: accepted.map(task => ({ taskId: task.id, title: task.title, paths: task.outputs })),
+    deliverables: accepted.map(task => ({ taskId: task.id, title: task.title, paths: task.outputs,
+      ...(task.takeover || task.review?.takeover ? { takeover: true, takeoverReason: task.takeover?.reason ?? task.review?.reason } : {}) })),
     evidence: [...new Set(accepted.flatMap(task => task.review?.findings?.flatMap(finding => finding.evidence) ?? []))],
     remaining: remaining.map(task => ({ taskId: task.id, title: task.title, status: task.status, reason: incompleteReason(task) })) }
 }
@@ -48,7 +49,9 @@ export function completionText(receipt) {
     ...(receipt.coverage?.status === 'untracked' ? ['验收范围：仅本计划；完整需求待核对。']
       : receipt.coverage ? [`原需求验收：${receipt.coverage.passed}/${receipt.coverage.total}`,
         ...receipt.coverage.items.filter(item => item.status !== 'pass').map(item => '未验收需求：' + item.id + ' ' + item.text)] : []),
-    ...receipt.deliverables.flatMap(task => task.paths.map(file => '交付物：' + file)),
+    ...receipt.deliverables.flatMap(task => task.takeover
+      ? [`主控接管完成：${task.title}；${task.takeoverReason || '已由主控核对完成'}`, ...task.paths.map(file => '交付物（主控接管）：' + file)]
+      : task.paths.map(file => '交付物：' + file)),
     ...(receipt.evidence.length ? ['验证证据：' + receipt.evidence.join('、')] : []),
     ...(receipt.reason ? ['原因：' + receipt.reason] : []),
     ...(receipt.cleanup?.remaining ?? []).map(task => `清理未完成：${task.taskId}（${task.role}）；${task.error || '尚未确认资源释放'}`),

@@ -36,11 +36,11 @@ const MAX_BODY_BYTES = 64 * 1024
  * `delegation-first` skill and is loaded only when the task calls for it.
  */
 const DISCIPLINE = [
-  "委派后主控规划验收、worker执行。complexity看未决难点；显式填reviewPolicy/reviewReason按风险审查。审查用分发者模型，delegation_models查模型。",
+  "委派后主控规划验收、worker执行。complexity看难点；显式填reviewPolicy/reviewReason(常规coordinator)。审查用主控，delegation_models查。",
   "delegation_verify后delegation_review按criterionId/ref验收。标准限用户要求及必要验证；重要问题返工，minor记录，复查不扩围。",
   "delegation_decide的relation:new/continue/update/question。补充先答复，变更steer原代理，答复acknowledge。修改失败须修复并核对原产物。",
   "有进展不停不换代理；按nextAction等通知。交report，长调查/阻塞记checkpoint。",
-  "stop须理由；验收默认continue由主控总结或继续，传inlineFiles/deliver才结束。对用户只讲结论、风险与建议，勿念内部术语。",
+  "stop须理由；验收默认continue由主控继续，传inlineFiles/deliver才结束。对用户讲结论、风险与建议，勿念术语。",
 ].join('\n')
 
 function discipline(config) {
@@ -484,6 +484,12 @@ export function apply(ctx) {
    * mistake would silently disarm the whole gate, so the scope is the agent
    * object the execution carries — the same key the registry uses.
    */
+  const listToolSchemas = (scope) => {
+    if (typeof ctx.tools.schemas === 'function') return ctx.tools.schemas(scope)
+    if (typeof ctx.tools.getAll === 'function') return ctx.tools.getAll(scope)
+    return []
+  }
+
   const canDelegate = (exec) => {
     const native = ctx.get('subagents')
     if (native?.startActivation && (typeof native.getProvider !== 'function' || native.getProvider('spawn'))) return true
@@ -499,7 +505,7 @@ export function apply(ctx) {
     // expose the tool through a name this list does not know. Fall back to the
     // global view, and never disarm the gate on a lookup failure.
     try {
-      return ctx.tools.schemas(scope).some((schema) => current.delegationTools.includes(schema.name))
+      return listToolSchemas(scope).some((schema) => current.delegationTools.includes(schema.name))
     } catch {
       return true
     }
@@ -508,7 +514,7 @@ export function apply(ctx) {
   const delegationAvailability = (agent, tools) => {
     if (!current.enabled) return { status: 'disabled', missingTools: [] }
     try {
-      const names = new Set((tools ?? ctx.tools.schemas(agent)).map(tool => tool.name))
+      const names = new Set((tools ?? listToolSchemas(agent)).map(tool => tool.name))
       const missingTools = MANAGED_ENTRY_POINTS.filter(name => !names.has(name) &&
         !(orchestration?.isToolHiddenByPolicy?.(agent?.id, name) && ctx.tools.get(name)))
       if (!ctx.tools.get('delegation_report')) missingTools.push('delegation_report')
@@ -520,19 +526,33 @@ export function apply(ctx) {
     running: true, startedAt: Date.now(), lastActivityAt: Date.now(), toolCalls: 0,
     activity: { kind: 'waiting_model_response' }, lastResult: null, unresolvedChanges: [], repairUsed: 0,
   }
-  const toolTarget = exec => {
-    const args = exec.arguments ?? {}
-    return String(args.file_path ?? args.path ?? args.notebook_path ?? '').slice(0, 1000)
+  const patchTargets = args => {
+    const patch = typeof args === 'string' ? args : args?.patch ?? args?.input
+    if (typeof patch !== 'string') return []
+    const targets = []
+    for (const line of patch.split(/\r?\n/)) {
+      const match = line.match(/^\*\*\* (?:Add File|Delete File|Update File|Move to): (.+)$/)
+      if (match?.[1]?.trim()) targets.push(match[1].trim().slice(0, 1000))
+    }
+    return [...new Set(targets)]
   }
+  const toolTargets = exec => {
+    const args = exec.arguments ?? {}
+    if (exec.name === 'apply_patch') return patchTargets(args)
+    const direct = args.file_path ?? args.path ?? args.notebook_path
+    return typeof direct === 'string' && direct.trim() ? [direct.trim().slice(0, 1000)] : []
+  }
+  const toolTarget = exec => toolTargets(exec)[0] ?? ''
   const changeKey = (exec, target) => {
-    if (!target) return exec.name + ':' + exec.callId
+    if (!target) return exec.name === 'apply_patch' ? 'apply_patch' : exec.name + ':' + exec.callId
     const cwd = sessions()?.get?.(exec.agent.id)?.header?.cwd ?? process.cwd()
     return path.resolve(cwd, target).replaceAll('\\', '/').toLowerCase()
   }
   const observeCoordinatorCall = (exec, state) => {
     if (!current.enabled || exec.name.startsWith('delegation_')) return
-    const execution = ensureExecution(state), now = Date.now(), target = toolTarget(exec)
-    state.activeCalls.set(exec.callId, { tool: exec.name, target, key: changeKey(exec, target), turn: state.turn })
+    const execution = ensureExecution(state), now = Date.now(), targets = toolTargets(exec), target = targets[0] ?? ''
+    const keys = targets.length ? targets.map(item => changeKey(exec, item)) : [changeKey(exec, '')]
+    state.activeCalls.set(exec.callId, { tool: exec.name, target, targets, key: keys[0], keys, turn: state.turn })
     if (state.activeCalls.size > 100) state.activeCalls.delete(state.activeCalls.keys().next().value)
     execution.toolCalls++
     execution.running = true; execution.lastActivityAt = now
@@ -642,11 +662,17 @@ export function apply(ctx) {
       execution.activity = active ? { kind: 'tool', tool: active.tool, target: active.target, at: now } : { kind: 'waiting_model', at: now }
       execution.lastResult = { tool: call.tool, target: call.target, at: now, failed }
       if (CHANGE_TOOLS.includes(exec.name)) {
+        const keys = call.keys?.length ? call.keys : [call.key]
+        const targets = call.targets?.length ? call.targets : [call.target]
         if (failed) {
-          const failure = { key: call.key, tool: call.tool, target: call.target, callId: exec.callId,
-            reason: (text.trim().split('\n')[0] || '文件修改工具返回错误').slice(0, 600), at: now }
-          execution.unresolvedChanges = [...execution.unresolvedChanges.filter(item => item.key !== call.key), failure].slice(-16)
-        } else if (call.target) execution.unresolvedChanges = execution.unresolvedChanges.filter(item => item.key !== call.key)
+          const reason = (text.trim().split('\n')[0] || '文件修改工具返回错误').slice(0, 600)
+          const added = keys.map((key, index) => ({ key, tool: call.tool, target: targets[index] ?? call.target, callId: exec.callId, reason, at: now }))
+          const keySet = new Set(keys)
+          execution.unresolvedChanges = [...execution.unresolvedChanges.filter(item => !keySet.has(item.key)), ...added].slice(-16)
+        } else if (call.target || exec.name === 'apply_patch') {
+          const keySet = new Set(keys)
+          execution.unresolvedChanges = execution.unresolvedChanges.filter(item => !keySet.has(item.key) && !(exec.name === 'apply_patch' && item.key === 'apply_patch'))
+        }
       }
     }
     if (!state || !state.delegationPending.has(exec.callId)) return
@@ -886,7 +912,7 @@ export function apply(ctx) {
         try {
           const native = ctx.get('subagents')
           if (native?.startActivation && (typeof native.getProvider !== 'function' || native.getProvider('spawn'))) return true
-          return ctx.tools.schemas().some((schema) => current.delegationTools.includes(schema.name))
+          return listToolSchemas().some((schema) => current.delegationTools.includes(schema.name))
         } catch {
           return false
         }

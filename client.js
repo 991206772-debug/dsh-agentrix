@@ -1629,6 +1629,11 @@ window.__ModuleLoader__.load({
 .ddf-acc-result-run { color:var(--ddf-focus-blue,#1664ff); font-weight:600; white-space:nowrap; }
 .ddf-acc-result- { color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); white-space:nowrap; }
 .ddf-acc-task-foot { margin:.5rem 0 0; font-size:.75rem; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); overflow-wrap:anywhere; }
+.ddf-acc-takeover { margin:.625rem 0 0; padding:.625rem .75rem; border:1px solid var(--ddf-focus-line,var(--dsw-alias-border-l1,#e5e6eb)); border-inline-start:3px solid var(--ddf-board-warning,#b45309); border-radius:.5rem; background:color-mix(in oklab,var(--ddf-board-warning,#b45309) 6%,var(--ddf-focus-surface,#fff)); font-size:.8125rem; line-height:1.55; }
+.ddf-acc-takeover[data-takeover-state="accepted"] { border-inline-start-color:var(--ddf-board-success,#128a45); background:color-mix(in oklab,var(--ddf-board-success,#128a45) 6%,var(--ddf-focus-surface,#fff)); }
+.ddf-acc-takeover-head { display:flex; align-items:center; flex-wrap:wrap; gap:.375rem .5rem; font-weight:600; color:var(--ddf-focus-ink,var(--dsw-alias-label-primary,#1f2329)); }
+.ddf-acc-takeover-reason { margin:.25rem 0 0; color:var(--ddf-focus-ink,var(--dsw-alias-label-primary,#1f2329)); overflow-wrap:anywhere; }
+.ddf-acc-takeover-note { margin:.25rem 0 0; font-size:.75rem; color:var(--ddf-focus-muted,var(--dsw-alias-label-secondary,#646a73)); }
 /* 需求逐项核对 */
 .ddf-acc-req-list { list-style:none; margin:.375rem 0 0; padding:0; }
 .ddf-acc-req-item { display:flex; align-items:center; gap:.625rem; padding:.5rem 0; border-bottom:1px solid var(--ddf-focus-hairline,var(--ddf-focus-line,#eef0f3)); font-size:.8125rem; }
@@ -1707,13 +1712,33 @@ window.__ModuleLoader__.load({
       return { direct: 'blue', running: 'blue', completed: 'green', plan_completed: 'amber', partial: 'amber', blocked: 'red', cancelled: 'gray', empty: 'gray', pending: 'gray', unknown: 'gray' }[view] || 'gray'
     }
 
+    function taskTakeoverOf(task) {
+      if (task?.takeover && typeof task.takeover === 'object') return task.takeover
+      if (task?.review?.takeover) return { by: 'coordinator', reason: task.review.reason || '', at: task.review.at }
+      return null
+    }
+
+    function taskStatusLabel(t, task, plan) {
+      const status = task?.status || 'queued'
+      const takeover = taskTakeoverOf(task)
+      if (status === 'review' && takeover) return t('acc.taskStatus.takeoverReview')
+      if (status === 'accepted' && takeover) return t('acc.taskStatus.takeoverAccepted')
+      const dependency = status === 'queued' && (task.dependsOn ?? []).some(id => (plan?.tasks ?? []).some(item => item.id === id && item.status !== 'accepted'))
+      if (dependency) return t('accordion.dependency')
+      return t('status.' + status)
+    }
+
     /** One task's real status, shared by the chips and the task cards. */
     function acceptanceTaskState(t, task, plan) {
       const status = task?.status || 'queued'
       const key = { accepted: 'accepted', review: 'review', running: 'running', starting: 'running', queued: 'queued', planned: 'planned', cancelled: 'cancelled', failed: 'failed', blocked: 'blocked' }[status] || 'queued'
       const tone = { accepted: 'green', review: 'amber', running: 'blue', queued: 'gray', planned: 'gray', cancelled: 'red', failed: 'red', blocked: 'red' }[key] || 'gray'
+      const takeover = taskTakeoverOf(task)
       const dependency = key === 'queued' && (task.dependsOn ?? []).some(id => plan?.tasks?.some(item => item.id === id && item.status !== 'accepted'))
-      return { key, tone, label: t('acc.taskStatus.' + (dependency ? 'dependency' : key)) }
+      const labelKey = key === 'review' && takeover ? 'takeoverReview'
+        : key === 'accepted' && takeover ? 'takeoverAccepted'
+        : dependency ? 'dependency' : key
+      return { key, tone, label: t('acc.taskStatus.' + labelKey), takeover }
     }
 
     function checkState(check, result = check?.result) {
@@ -1766,11 +1791,11 @@ window.__ModuleLoader__.load({
     /** "Acceptance criteria → actual verification → result" rows for one task. */
     function acceptanceTaskRows(t, task, plan) {
       const criteria = task.criteria ?? [], checks = task.checks ?? [], findings = task.review?.findings ?? []
-      const status = task.status || 'queued', state = acceptanceTaskState(t, task, plan)
+      const status = task.status || 'queued', state = acceptanceTaskState(t, task, plan), takeover = state.takeover
       const time = value => Number.isFinite(value) ? new Date(value).toLocaleTimeString() : ''
       const dependencies = (task.dependsOn ?? []).map(id => (plan?.tasks ?? []).find(item => item.id === id)?.title || id).join('、')
       const fallback = () => {
-        if (state.key === 'review') return { verification: t('acc.verify.waiting'), result: t('acc.result.wait'), cls: 'wait' }
+        if (state.key === 'review') return { verification: t(takeover ? 'acc.takeover.verifyWaiting' : 'acc.verify.waiting'), result: t('acc.result.wait'), cls: 'wait' }
         if (state.key === 'running') return { verification: t('acc.verify.running'), result: t('acc.result.running'), cls: 'run' }
         if (state.key === 'queued' || state.key === 'planned') return { verification: dependencies ? fill(t('acc.verify.waitingDependency'), { tasks: dependencies }) : t('acc.verify.waiting'), result: t('acc.result.pending'), cls: '' }
         if (['cancelled', 'failed', 'blocked'].includes(state.key)) return { verification: fill(t('acc.verify.stopped'), { reason: t('acc.result.stopped') }), result: t('acc.result.pending'), cls: '' }
@@ -1793,11 +1818,11 @@ window.__ModuleLoader__.load({
             if (summarized.raw) rawOutputs.push(summarized.raw)
             return (check?.tool || t('acc.verify.tool')) + ' · ' + t(label)
               + (time(result?.at) ? ' · ' + time(result.at) : '') + (summarized.headline ? ' · ' + summarized.headline : '')
-          }).join('；') || t('acc.verify.noCheck')
+          }).join('；') || t(takeover && status === 'review' ? 'acc.takeover.verifyWaiting' : 'acc.verify.noCheck')
           const states = bound.map(check => checkState(check, current(check)))
           const active = states.find(state => ['running', 'stopping'].includes(state))
           const problem = states.find(state => ['timed_out', 'interrupted', 'cancelled', 'failed'].includes(state))
-          const passed = finding?.status === 'pass' && bound.length > 0 && bound.every(check => current(check)?.passed === true)
+          const passed = finding?.status === 'pass' && (bound.length > 0 ? bound.every(check => current(check)?.passed === true) : status === 'accepted')
           const name = criterionId + ' · ' + (task.requirementIds?.[index] ? task.requirementIds[index] + ' · ' : '') + String(criterion).replace(/^C\d+\s+/, '')
           const verdict = active ?? problem ?? (finding?.status === 'fail' ? 'failed' : passed ? 'passed' : null)
           const headline = rawOutputs.length && finding?.finding ? finding.finding + '（' + verification + '）' : verification
@@ -1853,20 +1878,21 @@ window.__ModuleLoader__.load({
      * renders, so a user's manual open/close survives progress refreshes.
      */
     function AcceptanceTaskCard({ t, task, plan, defaultOpen }) {
-      const state = acceptanceTaskState(t, task, plan)
+      const state = acceptanceTaskState(t, task, plan), takeover = state.takeover
       const rows = acceptanceTaskRows(t, task, plan)
       const route = task.modelRoute?.actual ?? task.modelRoute?.resolved ?? task.modelRoute?.requested ?? task.model
       const audit = task.audit
       const reviewed = audit?.status === 'completed' && audit.forAttempt === task.attempts && audit.specVerdict === 'pass' && audit.qualityVerdict === 'pass'
       const reviewLabel = audit ? reviewed ? t('acc.task.reviewed') : t('audit.title') + ' · ' + t('audit.' + audit.status) : ''
-      const meta = [route?.model ? t('acc.task.worker') + ' ' + route.model : '', reviewLabel].filter(Boolean).join(' · ') || t('acc.task.noModel')
+      const meta = [route?.model ? t('acc.task.worker') + ' ' + route.model : takeover ? t('acc.takeover.label') : '', reviewLabel].filter(Boolean).join(' · ') || t('acc.task.noModel')
       const outputs = (task.outputs ?? []).join('、')
       const report = task.execution?.reportPath || task.audit?.execution?.reportPath
       const foot = [outputs ? fill(t(task.status === 'accepted' ? 'acc.task.deliverables' : 'acc.task.planned'), { paths: outputs }) : '',
         report ? fill(t('acc.task.report'), { path: report }) : ''].filter(Boolean).join(' · ')
       const evidence = (task.review?.findings ?? []).flatMap(item => item.evidence ?? [])
       return h('details', { className: 'ddf-acc-task', 'data-acceptance-task': task.id,
-        'data-status': task.status || 'queued', open: defaultOpen ? true : undefined },
+        'data-status': task.status || 'queued', 'data-takeover': takeover ? (task.status === 'accepted' ? 'accepted' : 'review') : undefined,
+        open: defaultOpen ? true : undefined },
         h('summary', { className: 'ddf-acc-task-head' },
           h('span', { className: 'ddf-acc-task-chev', 'aria-hidden': 'true' }),
           h('span', { className: 'ddf-acc-dot', 'data-tone': state.tone, 'aria-hidden': 'true' }),
@@ -1874,6 +1900,13 @@ window.__ModuleLoader__.load({
           h('span', { className: 'ddf-acc-pill', 'data-tone': state.tone }, state.label),
           h('span', { className: 'ddf-acc-task-meta' }, meta)),
         h('div', { className: 'ddf-acc-task-body' },
+          takeover ? h('div', { className: 'ddf-acc-takeover', 'data-acceptance-takeover': task.status === 'accepted' ? 'accepted' : 'review',
+            'data-takeover-state': task.status === 'accepted' ? 'accepted' : 'review' },
+            h('div', { className: 'ddf-acc-takeover-head' },
+              h('span', { className: 'ddf-acc-pill', 'data-tone': state.tone }, state.label),
+              Number.isFinite(takeover.at) ? h('span', { className: 'ddf-acc-sub' }, new Date(takeover.at).toLocaleString()) : null),
+            h('p', { className: 'ddf-acc-takeover-reason' }, h('strong', null, t('acc.takeover.reason') + '：'), takeover.reason || t('view.boardNoReason')),
+            h('p', { className: 'ddf-acc-takeover-note' }, t(task.status === 'accepted' ? 'acc.takeover.acceptedNote' : 'acc.takeover.awaitingVerify'))) : null,
           h('table', { className: 'ddf-acc-criteria' },
             h('thead', null, h('tr', null, h('th', null, t('acc.criteria')), h('th', null, t('acc.verification')), h('th', null, t('acc.conclusion')))),
             h('tbody', null, ...rows.map((row, index) => h('tr', { key: index },
@@ -1941,7 +1974,7 @@ window.__ModuleLoader__.load({
             if (!id || lookup.has(id)) continue
             const ok = finding.status !== 'fail'
             const desc = finding.finding || t('acc.evidence.reviewFallback')
-            lookup.set(id, { ok, desc, raw: '', taskTitle, tool: t('acc.task.worker'), time: '' })
+            lookup.set(id, { ok, desc, raw: '', taskTitle, tool: t(taskTakeoverOf(task) ? 'acc.takeover.label' : 'acc.task.worker'), time: '' })
           }
         }
       }
@@ -1994,6 +2027,37 @@ window.__ModuleLoader__.load({
           h('span', { className: 'k' }, key), h('span', { className: 'v' }, value))))
       }
       return h('div', { className: 'ddf-acc-section', 'data-acc-section': section.kind }, label, body)
+    }
+
+    function takeoverEntriesOf(receipt, tasks = []) {
+      const entries = []
+      const seen = new Set()
+      for (const task of tasks) {
+        const takeover = taskTakeoverOf(task)
+        if (!takeover) continue
+        seen.add(task.id)
+        entries.push({
+          taskId: task.id,
+          title: task.title || task.id,
+          status: task.status || 'review',
+          reason: takeover.reason || '',
+          paths: task.outputs ?? [],
+          at: takeover.at,
+        })
+      }
+      for (const item of receipt?.deliverables ?? []) {
+        if (!item?.takeover || seen.has(item.taskId)) continue
+        seen.add(item.taskId)
+        entries.push({
+          taskId: item.taskId,
+          title: item.title || item.taskId,
+          status: 'accepted',
+          reason: item.takeoverReason || '',
+          paths: item.paths ?? [],
+          at: null,
+        })
+      }
+      return entries
     }
 
     /**
@@ -2073,23 +2137,34 @@ window.__ModuleLoader__.load({
           { label: t('acc.direct.sectionSummary'), kind: 'kv', rows: summaryRows }
         ]
       } else if (view === 'running') {
+        const takeoverReview = tasks.some(task => task.status === 'review' && taskTakeoverOf(task))
         Object.assign(model, { tone: 'blue', icon: '…',
           heading: fill(t('acc.running.heading'), { returned, total: tasks.length }),
           sub: fill(t('acc.running.sub'), { total: tasks.length, running, waiting, review }),
-          line: t('acc.running.line'), next: t('acc.running.next'), foot: t('acc.running.foot'), chips })
+          line: t(takeoverReview && running === 0 ? 'acc.takeover.runningLine' : 'acc.running.line'),
+          next: t(takeoverReview && running === 0 ? 'acc.takeover.runningNext' : 'acc.running.next'),
+          foot: t('acc.running.foot'), chips })
       } else if (view === 'completed' || view === 'plan_completed') {
         const scoped = view === 'plan_completed'
+        const takeoverRows = takeoverEntriesOf(receipt, tasks)
+          .filter(entry => entry.status === 'accepted')
+          .map(entry => [entry.title, t('acc.taskStatus.takeoverAccepted') + ' · ' + t('acc.takeover.reason') + '：' + (entry.reason || t('view.boardNoReason'))])
         Object.assign(model, { tone: scoped ? 'amber' : 'green', icon: scoped ? '!' : '✓', heading: t(scoped ? 'completion.planCompleted' : 'acc.completed.heading'),
           sub: fill(t('acc.completed.sub'), { accepted: receipt?.accepted ?? accepted, total: receipt?.total ?? tasks.length, files: files.length }),
           line: t(scoped ? 'acc.planCompleted.line' : 'acc.completed.line'), next: scoped ? completionNext(t, plan) : t('acc.completed.next'),
           foot: t(scoped ? 'acc.planCompleted.foot' : 'acc.completed.foot'), receipt: receiptLabel })
-        model.sections = [{ label: t('acc.files'), count: files.length, kind: 'files', items: files.map(path => ({ path })) }, evidenceSection]
+        model.sections = [{ label: t('acc.files'), count: files.length, kind: 'files', items: files.map(path => ({ path })) }, evidenceSection,
+          ...(takeoverRows.length ? [{ label: t('acc.takeover.label'), count: takeoverRows.length, kind: 'kv', rows: takeoverRows }] : [])]
       } else if (view === 'partial') {
+        const takeoverRows = takeoverEntriesOf(receipt, tasks)
+          .filter(entry => entry.status === 'accepted' || entry.status === 'review')
+          .map(entry => [entry.title, t(entry.status === 'accepted' ? 'acc.taskStatus.takeoverAccepted' : 'acc.taskStatus.takeoverReview') + ' · ' + t('acc.takeover.reason') + '：' + (entry.reason || t('view.boardNoReason'))])
         Object.assign(model, { tone: 'amber', icon: '!', heading: fill(t('acc.partial.heading'), { accepted: receipt?.accepted ?? accepted, total: receipt?.total ?? tasks.length }),
           sub: receiptLabel, line: t('acc.partial.line'), next: t('acc.partial.next'), foot: t('acc.partial.foot'), chips })
         model.sections = [
           { label: t('acc.unfinished'), kind: 'list', items: unfinished.length ? unfinished : [t('acc.result.wait')] },
-          { label: t('acc.files'), count: files.length, kind: 'files', items: files.map(path => ({ path })) }, evidenceSection ]
+          { label: t('acc.files'), count: files.length, kind: 'files', items: files.map(path => ({ path })) }, evidenceSection,
+          ...(takeoverRows.length ? [{ label: t('acc.takeover.label'), count: takeoverRows.length, kind: 'kv', rows: takeoverRows }] : []) ]
       } else if (view === 'blocked') {
         Object.assign(model, { tone: 'red', icon: '!', heading: t('acc.blocked.heading'), sub: receiptLabel,
           line: t('acc.blocked.line'), next: t('acc.blocked.next'), foot: t('acc.blocked.foot'), chips })
@@ -2175,7 +2250,11 @@ window.__ModuleLoader__.load({
         cleanupItems,
         receipt.reason ? h('p', null, t('completion.reason') + '：' + receipt.reason) : null,
         receipt.deliverables.length ? h('div', null, h('b', null, t('completion.deliverables')),
-          h('ul', null, ...receipt.deliverables.map(task => h('li', { key: task.taskId }, task.title + '：' + task.paths.join('、'))))) : null,
+          h('ul', null, ...receipt.deliverables.map(task => h('li', { key: task.taskId },
+            task.title,
+            task.takeover ? '（' + t('acc.takeover.deliverableTag') + '）' : '',
+            '：', task.paths.join('、'),
+            task.takeover && task.takeoverReason ? '（' + t('acc.takeover.reason') + '：' + task.takeoverReason + '）' : '')))) : null,
         receipt.remaining.length ? h('div', null, h('b', null, t('completion.remaining')),
           h('ul', null, ...receipt.remaining.map(task => h('li', { key: task.taskId }, task.title + '：' + task.reason)))) : null,
         h('details', null, h('summary', null, t('completion.evidence')),
@@ -2221,9 +2300,9 @@ window.__ModuleLoader__.load({
             : activity?.kind ? t('supervision.activity.' + activity.kind) : t('live.unknown')
         }
         if (target !== task) return t('audit.' + target.status)
-        if (task.status === 'review') return t('view.acceptanceReview')
+        if (task.status === 'review') return t(taskTakeoverOf(task) ? 'acc.takeover.verifyWaiting' : 'view.acceptanceReview')
         if (task.status === 'queued') return plan.dispatchWait?.message || t(waitingOnDependencies(task) ? 'view.actualDependency' : 'view.actualQueued')
-        return t('status.' + task.status)
+        return taskStatusLabel(t, task, plan)
       }
       return h('section', { className: 'ddf-chat-notice ddf-chat-live', 'data-kind': 'progress', role: 'status' },
         h('style', null, CHAT_NOTICE_STYLES + ARTIFACT_STYLES),
@@ -2238,25 +2317,28 @@ window.__ModuleLoader__.load({
           const route = routeOf(target) ?? (target === audit ? task.dispatcherModel : null)
           const status = requestRefused(target) && ['failed', 'blocked'].includes(target.status) ? t('dock.requestRefused')
             : target === audit ? live(audit) ? t('accordion.reviewing') : t('audit.' + audit.status)
-              : task.status === 'queued' && waitingOnDependencies(task) ? t('accordion.dependency') : t('status.' + task.status)
+              : taskStatusLabel(t, task, plan)
+          const takeover = taskTakeoverOf(task)
           const problem = task.status === 'accepted' ? null : chatProblem({ status: task.status, cancelled: plan.cancelled, tasks: [task] })
           const checks = task.checks ?? []
           return h('details', { key: task.id, className: 'ddf-chat-task', 'data-task-id': task.id, 'data-status': target.status, open: index === 0 },
             h('summary', { className: 'ddf-chat-task-summary' },
               h('span', { className: 'ddf-chat-task-identity' }, h('strong', { className: 'ddf-chat-task-title' }, task.title || task.id),
                 h('span', { className: 'ddf-chat-task-model', title: route ? `${route.provider} / ${route.model}` : undefined },
-                  t(target === audit ? 'audit.title' : 'accordion.worker') + ' · ' + (route?.model || t('dock.unknownModel')))),
+                  t(target === audit ? 'audit.title' : takeover ? 'acc.takeover.label' : 'accordion.worker') + ' · ' + (route?.model || t(takeover ? 'acc.takeover.deliverableTag' : 'dock.unknownModel')))),
               h('span', { className: 'ddf-chat-task-status' }, status)),
             h('div', { className: 'ddf-chat-task-body' },
               task.scope ? h('p', { className: 'ddf-chat-live-meta' }, t('accordion.scope') + '：' + task.scope) : null,
+              takeover ? h('p', null, h('strong', null, t('acc.takeover.reason') + '：'), takeover.reason || t('view.boardNoReason')) : null,
               h(ChatTaskActivity, { t, task, label: t('accordion.worker'), route: routeOf(task), action: current(task) }),
               task.execution?.summary ? h('p', null, t('accordion.report') + '：' + task.execution.summary) : null,
               audit ? h(ChatTaskActivity, { t, task: audit, label: t('audit.title'), route: routeOf(audit) ?? task.dispatcherModel, action: current(task, audit) }) : null,
               audit?.execution?.summary ? h('p', null, t('accordion.auditReport') + '：' + audit.execution.summary) : null,
               h(TaskArtifacts, { t, plan, task, surface: 'chat' }),
               audit ? h(TaskArtifacts, { t, plan, task, role: 'reviewer', surface: 'chat' }) : null,
-              h('p', { className: 'ddf-chat-live-meta' }, t('accordion.acceptance') + '：' + t(task.status === 'accepted' ? 'status.accepted'
-                : task.status === 'cancelled' ? 'view.acceptanceStopped' : 'view.acceptanceReview'), ' · ', checks.length
+              h('p', { className: 'ddf-chat-live-meta' }, t('accordion.acceptance') + '：' + (task.status === 'cancelled'
+                ? t('view.acceptanceStopped')
+                : takeover ? status : t(task.status === 'accepted' ? 'status.accepted' : 'view.acceptanceReview')), ' · ', checks.length
                 ? fill(t('accordion.verified'), { passed: checks.filter(check => check.result?.passed).length, total: checks.length }) : t('accordion.noChecks')),
               h(ChatPlanProblem, { t, plan, problem, compact: true, ownerId: task.id })))
         })),
@@ -3027,13 +3109,14 @@ window.__ModuleLoader__.load({
       const selected = route?.resolved ?? route?.requested
       const mismatch = task.issue?.code === 'MODEL_ROUTE_MISMATCH' || Boolean(route?.rejected)
       const tier = route?.role ? t('models.' + route.role) : task.complexity === 'complex' ? t('models.complex') : t('models.routine')
-      const audit = task.audit
+      const audit = task.audit, takeover = taskTakeoverOf(task)
       const auditSelected = audit?.modelRoute?.actual ?? audit?.modelRoute?.resolved ?? audit?.modelRoute?.requested ?? task.dispatcherModel
-      const status = value => h('span', { className: 'ddf-status', 'data-status': value }, t('status.' + value))
+      const status = value => h('span', { className: 'ddf-status', 'data-status': value }, taskStatusLabel(t, task))
       return h('details', { className: compact ? 'ddf-board-task-details' : 'ddf-task' },
         compact ? h('summary', null, t('view.boardDetails')) : h('summary', null, h('strong', null, task.title || task.id), status(task.status),
           h('span', { className: 'ddf-diff-meta' }, fill(t('plans.taskComplexity'), { complexity: t('models.' + (task.complexity || 'routine')) }))),
         h('div', { className: 'ddf-task-body' },
+          takeover ? h('p', { className: 'ddf-hint' }, taskStatusLabel(t, task) + ' · ' + t('acc.takeover.reason') + '：' + (takeover.reason || t('view.boardNoReason'))) : null,
           h('div', null, `${tier} → ${selected?.model ?? task.model?.model ?? t('plans.modelUnknown')}`,
             h('span', { className: 'ddf-model-check' }, t(modelStatusKey(task)))),
           h('p', { className: 'ddf-hint' }, t('plans.modelReason') + '：' + (task.complexityReason || t('plans.modelReasonUnknown'))),
@@ -3403,7 +3486,7 @@ window.__ModuleLoader__.load({
     }
 
     function DashboardTaskCard({ t, task, plan, rootTask, onFix, artifactActions }) {
-      const status = task.status || 'queued'
+      const status = task.status || 'queued', takeover = taskTakeoverOf(task)
       const route = task.modelRoute?.actual ?? task.modelRoute?.resolved ?? task.modelRoute?.requested ?? task.model
       const auditActivity = task.audit ? t('audit.title') + ' · ' + t('audit.' + task.audit.status) : ''
       const dependencies = (task.dependsOn ?? []).map(id => plan.tasks.find(item => item.id === id)).filter(item => item && item.status !== 'accepted')
@@ -3412,7 +3495,7 @@ window.__ModuleLoader__.load({
       const liveActivity = ['starting', 'running'].includes(current.status) && current.supervision?.activity
       const activity = waiting || (liveActivity ? (current.execution ? t('supervision.reporting')
         : t('supervision.activity.' + current.supervision.activity.kind) + (current.supervision.activity.tool ? '：' + current.supervision.activity.tool : ''))
-        : auditActivity || task.execution?.summary || (task.progress?.tool ? t('view.latestActivity') + '：' + task.progress.tool : t('view.boardNoActivity')))
+        : auditActivity || (status === 'review' && takeover ? t('acc.takeover.verifyWaiting') : '') || task.execution?.summary || (task.progress?.tool ? t('view.latestActivity') + '：' + task.progress.tool : t('view.boardNoActivity')))
       const reason = ['failed', 'blocked', 'cancelled'].includes(status) ? dashboardReason(t, task) : ''
       const affected = dashboardAffected(task, plan.tasks)
       const issue = taskServiceIssue(t, task), auditIssue = taskServiceIssue(t, task.audit)
@@ -3423,6 +3506,7 @@ window.__ModuleLoader__.load({
       const auditRoute = task.audit?.modelRoute?.actual ?? task.audit?.modelRoute?.resolved ?? task.audit?.modelRoute?.requested ?? task.dispatcherModel
       const fact = (label, value, note, kind) => h('div', { 'data-fact': kind }, h('dt', null, t(label)), h('dd', null, value,
         note ? h('span', { className: 'ddf-board-fact-note' }, note) : null))
+      const statusText = taskStatusLabel(t, task, plan)
       return h('article', { className: 'ddf-board-task', 'data-task-id': task.id, 'data-status': status,
         'data-root': isRoot ? 'true' : 'false', 'data-affected': affected ? 'true' : 'false' },
         h('div', { className: 'ddf-board-task-head' },
@@ -3431,7 +3515,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'ddf-board-task-meta' },
               isRoot ? h('span', { className: 'ddf-board-task-tag' }, t('view.boardRootCause')) : null,
               affected ? h('span', { className: 'ddf-board-task-tag' }, t('view.boardAffected')) : null)),
-          h('span', { className: 'ddf-board-task-status' }, t('status.' + status))),
+          h('span', { className: 'ddf-board-task-status' }, statusText)),
         h('dl', { className: 'ddf-board-task-facts' },
           fact('view.taskModel', h('strong', { title: detail }, route?.model || t('plans.modelUnknown')),
             h('span', { className: 'ddf-board-model-check', 'data-state': modelStatusKey(task) },
@@ -3439,7 +3523,9 @@ window.__ModuleLoader__.load({
           fact('view.taskComplexity', task.complexity === 'complex' ? t('view.taskComplex') : task.complexity === 'routine' ? t('view.taskRoutine') : t('cfg.unknown'), null, 'complexity'),
           fact('view.taskAudit', task.reviewPolicy === 'coordinator' && !task.audit ? t('view.auditCoordinator') : auditRoute?.model || t(reviewPolicyKey(task)),
             task.audit ? t('audit.' + task.audit.status) : task.reviewPolicy === 'independent' ? t('view.auditExplicit') : null, 'audit'),
-          fact('view.taskAcceptance', t(status === 'accepted' ? 'status.accepted' : status === 'cancelled' ? 'view.acceptanceStopped' : status === 'review' ? 'view.acceptanceReview' : 'view.acceptancePending'), null, 'acceptance')),
+          fact('view.taskAcceptance', takeover && (status === 'review' || status === 'accepted') ? statusText
+            : t(status === 'accepted' ? 'status.accepted' : status === 'cancelled' ? 'view.acceptanceStopped' : status === 'review' ? 'view.acceptanceReview' : 'view.acceptancePending'), null, 'acceptance')),
+        takeover ? h('p', { className: 'ddf-board-task-line' }, h('strong', null, t('acc.takeover.reason') + '：'), takeover.reason || t('view.boardNoReason')) : null,
         h('p', { className: 'ddf-board-task-line', 'data-current-activity': true }, h('strong', null, t('view.currentAction') + '：'), activity),
         h('p', { className: 'ddf-board-task-line' }, h('strong', null, t('plans.modelReason') + '：'), task.complexityReason || t('plans.modelReasonUnknown')),
         task.reviewPolicy ? h('p', { className: 'ddf-board-task-line' }, h('strong', null, t('view.auditReason') + '：'), task.reviewReason) : null,
@@ -3468,7 +3554,7 @@ window.__ModuleLoader__.load({
       'focus.worker': '执行者', 'focus.reviewer': '独立审查', 'focus.request': '本次需求', 'focus.decision': '主控判断',
       'focus.started': '开始执行', 'focus.tool': '工具记录', 'focus.activity': '当前活动', 'focus.checkpoint': '阶段记录 · 待核实',
       'focus.report': '正式报告 · 尚未验收', 'focus.reportAccepted': '正式报告 · 已验收', 'focus.reportStopped': '正式报告 · 任务已停止，未验收', 'focus.auditReport': '独立审查报告', 'focus.verification': '实际验证',
-      'focus.review': '主控验收记录', 'focus.issue': '异常记录', 'focus.waiting': '等待原因', 'focus.receipt': '程序交付回执',
+      'focus.review': '主控验收记录', 'focus.takeover': '主控接管', 'focus.issue': '异常记录', 'focus.waiting': '等待原因', 'focus.receipt': '程序交付回执',
       'focus.toolReturned': '工具已返回，正确性尚待验证', 'focus.toolFailed': '工具返回错误', 'focus.empty': '尚未记录执行活动',
       'focus.memberEmpty': '该成员尚未产生记录', 'focus.recordsHint': '依据当前快照保留的近期工具活动、阶段记录和报告展示；完整证据见任务详情。',
       'focus.tasks': '任务详情', 'focus.close': '收起任务详情', 'focus.context': '需求与主控判断', 'focus.member': '按成员筛选',
@@ -3488,7 +3574,7 @@ window.__ModuleLoader__.load({
       'focus.worker': 'Worker', 'focus.reviewer': 'Independent reviewer', 'focus.request': 'Current request', 'focus.decision': 'Coordinator decision',
       'focus.started': 'Execution started', 'focus.tool': 'Tool record', 'focus.activity': 'Current activity', 'focus.checkpoint': 'Checkpoint · not verified',
       'focus.report': 'Formal report · not accepted', 'focus.reportAccepted': 'Formal report · accepted', 'focus.reportStopped': 'Formal report · stopped without acceptance', 'focus.auditReport': 'Independent review report', 'focus.verification': 'Actual verification',
-      'focus.review': 'Coordinator acceptance record', 'focus.issue': 'Issue record', 'focus.waiting': 'Waiting reason', 'focus.receipt': 'Program delivery receipt',
+      'focus.review': 'Coordinator acceptance record', 'focus.takeover': 'Coordinator takeover', 'focus.issue': 'Issue record', 'focus.waiting': 'Waiting reason', 'focus.receipt': 'Program delivery receipt',
       'focus.toolReturned': 'Tool returned; correctness still requires verification', 'focus.toolFailed': 'Tool returned an error', 'focus.empty': 'No execution activity recorded',
       'focus.memberEmpty': 'No records for this member yet', 'focus.recordsHint': 'Recent tool activity, checkpoints and reports retained in the current snapshot. Full evidence is available in task details.',
       'focus.tasks': 'Task details', 'focus.close': 'Close task details', 'focus.context': 'Request and coordinator decision', 'focus.member': 'Filter by member',
@@ -3578,8 +3664,16 @@ window.__ModuleLoader__.load({
       'acc.verify.noCheck': '尚未记录实际验证', 'acc.verify.review': '主控验收记录', 'acc.verify.accepted': '主控已逐条验证并验收',
       'acc.verify.tool': '工具', 'acc.noCriteria': '未记录验收标准',
       'acc.taskStatus.accepted': '已验收', 'acc.taskStatus.review': '待验收', 'acc.taskStatus.running': '执行中',
+      'acc.taskStatus.takeoverReview': '主控已接管，待验证', 'acc.taskStatus.takeoverAccepted': '主控接管，已验收',
       'acc.taskStatus.queued': '待派单', 'acc.taskStatus.dependency': '等待前置', 'acc.taskStatus.cancelled': '已取消', 'acc.taskStatus.failed': '执行失败',
       'acc.taskStatus.blocked': '已阻塞', 'acc.taskStatus.planned': '未开始',
+      'acc.takeover.label': '主控接管', 'acc.takeover.reason': '接管理由',
+      'acc.takeover.awaitingVerify': '已由主控接管，待完成实际验证与逐条验收后方可计入交付。',
+      'acc.takeover.acceptedNote': '已由主控接管并完成实际验证与逐条验收。',
+      'acc.takeover.runningLine': '部分任务已由主控接管并转入待验证；需完成实际验证并逐条验收后才会生成交付回执。',
+      'acc.takeover.runningNext': '主控对已接管任务运行实际验证并逐条验收；验收通过前不计入已完成交付。',
+      'acc.takeover.verifyWaiting': '主控已接管，等待实际验证与逐条验收',
+      'acc.takeover.deliverableTag': '主控接管', 'acc.takeover.summary': '接管交付：{tasks}',
       'acc.task.worker': '执行者', 'acc.task.reviewed': '独立审查通过', 'acc.task.noModel': '未记录执行模型',
       'acc.task.deliverables': '交付：{paths}', 'acc.task.planned': '计划交付：{paths}',
       'acc.task.report': '报告：{path}', 'acc.task.evidence': '证据',
@@ -3690,8 +3784,16 @@ window.__ModuleLoader__.load({
       'acc.verify.noCheck': 'No actual verification recorded', 'acc.verify.review': 'Coordinator acceptance record',
       'acc.verify.accepted': 'Verified and accepted by the coordinator', 'acc.verify.tool': 'tool', 'acc.noCriteria': 'No acceptance criteria recorded',
       'acc.taskStatus.accepted': 'Accepted', 'acc.taskStatus.review': 'Awaiting acceptance', 'acc.taskStatus.running': 'Running',
+      'acc.taskStatus.takeoverReview': 'Coordinator takeover, awaiting verification', 'acc.taskStatus.takeoverAccepted': 'Accepted (coordinator takeover)',
       'acc.taskStatus.queued': 'Queued', 'acc.taskStatus.dependency': 'Waiting for prerequisite', 'acc.taskStatus.cancelled': 'Cancelled', 'acc.taskStatus.failed': 'Failed',
       'acc.taskStatus.blocked': 'Blocked', 'acc.taskStatus.planned': 'Not started',
+      'acc.takeover.label': 'Coordinator takeover', 'acc.takeover.reason': 'Takeover reason',
+      'acc.takeover.awaitingVerify': 'Taken over by the coordinator; actual verification and acceptance are pending before delivery.',
+      'acc.takeover.acceptedNote': 'Taken over, verified, and accepted by the coordinator.',
+      'acc.takeover.runningLine': 'Some tasks were taken over by the coordinator and await verification; a receipt is generated only after actual verification and acceptance.',
+      'acc.takeover.runningNext': 'The coordinator runs actual verification and accepts the taken-over tasks; nothing counts as delivered until accepted.',
+      'acc.takeover.verifyWaiting': 'Coordinator takeover; awaiting actual verification and acceptance',
+      'acc.takeover.deliverableTag': 'Coordinator takeover', 'acc.takeover.summary': 'Taken-over deliverables: {tasks}',
       'acc.task.worker': 'Worker', 'acc.task.reviewed': 'Independent review passed', 'acc.task.noModel': 'No worker model recorded',
       'acc.task.deliverables': 'Delivered: {paths}', 'acc.task.planned': 'Planned: {paths}',
       'acc.task.report': 'Report: {path}', 'acc.task.evidence': 'Evidence',
@@ -3774,7 +3876,10 @@ window.__ModuleLoader__.load({
             (task.title || task.id) + ' · ' + check.tool + ' · ' + t(label) + (check.result.summary ? ' · ' + check.result.summary : ''),
             check.result.at, task.id)
         }
-        if (task.review) add('review:' + task.id + ':' + task.attempts, 'coordinator', 'review', (task.title || task.id) + ' · ' + t('status.' + task.status), task.review.at, task.id)
+        const takeover = taskTakeoverOf(task)
+        if (takeover) add('takeover:' + task.id, 'coordinator', 'takeover',
+          (task.title || task.id) + ' · ' + (takeover.reason || taskStatusLabel(t, task, plan)), takeover.at, task.id)
+        if (task.review) add('review:' + task.id + ':' + task.attempts, 'coordinator', 'review', (task.title || task.id) + ' · ' + taskStatusLabel(t, task, plan), task.review.at, task.id)
         if (task.status === 'queued') add('waiting:' + task.id, 'worker:' + task.id, 'waiting',
           (task.dependsOn ?? []).some(id => plan.tasks.some(item => item.id === id && item.status !== 'accepted')) ? t('accordion.dependency') : plan.dispatchWait?.message || t('view.actualQueued'), null, task.id)
         if (task.stop) add('stop:' + task.id, 'worker:' + task.id, 'issue', task.stop.reason, task.stop.at, task.id)
@@ -4085,6 +4190,14 @@ window.__ModuleLoader__.load({
         drawerToggle,
         plan ? h('details', { className: 'ddf-board-diagnostics' }, h('summary', null, t('view.source')), h(PlanDetails, { t, plan, sessionId, hidden: false })) : null)) : null
 
+      const takeoverEntries = takeoverEntriesOf(receipt, tasks)
+      const acceptedTakeover = takeoverEntries.filter(entry => entry.status === 'accepted')
+      const takeoverFileInfo = new Map()
+      for (const entry of acceptedTakeover) {
+        for (const filePath of entry.paths) {
+          if (filePath && !takeoverFileInfo.has(filePath)) takeoverFileInfo.set(filePath, entry)
+        }
+      }
       const parsedFiles = deliverablePaths.map(splitDeliverablePath)
       const normalizedQuery = String(fileQuery || '').trim().toLowerCase()
       const filteredFiles = normalizedQuery ? parsedFiles.filter(item => item.fullPath.toLowerCase().includes(normalizedQuery)) : parsedFiles
@@ -4092,11 +4205,13 @@ window.__ModuleLoader__.load({
         const relDir = prefix && item.dir.startsWith(prefix) ? item.dir.slice(prefix.length) : item.dir
         const copied = artifactActions?.result?.path === item.fullPath && artifactActions.result.status === 'copied'
         const failed = artifactActions?.result?.path === item.fullPath && artifactActions.result.status === 'failed'
+        const takeoverInfo = takeoverFileInfo.get(item.fullPath)
         return h('li', { key: item.fullPath + ':' + index, className: 'ddf-acc-file-row', 'data-acc-file': item.fullPath },
           h('span', { className: 'ddf-acc-ext', 'data-ext': item.ext }, item.ext),
           h('div', { className: 'ddf-acc-file-main', title: item.fullPath },
             h('span', { className: 'ddf-acc-file-name' }, item.name),
             relDir ? h('span', { className: 'ddf-acc-file-dir' }, relDir) : null),
+          takeoverInfo ? h('span', { className: 'ddf-acc-pill', 'data-tone': 'green', title: takeoverInfo.reason || undefined }, t('acc.takeover.deliverableTag')) : null,
           artifactActions?.copy ? h('span', { className: 'ddf-acc-copy-wrap' },
             h('button', { type: 'button', className: 'ddf-acc-mini', 'data-acc-copy': item.fullPath,
               'data-copied': copied ? 'true' : undefined, 'aria-label': t('artifacts.copy') + '：' + item.fullPath,
@@ -4143,6 +4258,11 @@ window.__ModuleLoader__.load({
           onClick: () => onCopyText('files', filteredFiles.map(item => item.fullPath).join('\n'), t('acc.files.copiedAll')) },
           fill(t('acc.files.copyAll'), { count: filteredFiles.length })),
         copyFeedback('files')),
+      acceptedTakeover.length ? h('div', { className: 'ddf-acc-takeover', 'data-takeover-state': 'accepted', style: { marginBottom: '0.75rem' } },
+        h('div', { className: 'ddf-acc-takeover-head' },
+          h('span', { className: 'ddf-acc-pill', 'data-tone': 'green' }, t('acc.taskStatus.takeoverAccepted'))),
+        ...acceptedTakeover.map(entry => h('p', { key: entry.taskId, className: 'ddf-acc-takeover-reason' },
+          h('strong', null, entry.title + ' · '), t('acc.takeover.reason') + '：' + (entry.reason || t('view.boardNoReason'))))) : null,
       ...(Array.isArray(filesContent) ? filesContent : [filesContent])) : null
 
       const evidencePanel = availableTabs.some(item => item.id === 'evidence') ? h('section', {
@@ -4200,6 +4320,7 @@ window.__ModuleLoader__.load({
                 h('pre', { className: 'ddf-acc-raw-pre' }, receiptEvidence.join('\n'))))
           : (receiptEvidence.join('、') || t('acc.receiptRows.none'))],
         [t('acc.receiptRows.deliverables'), String((receipt.deliverables ?? []).length)],
+        ...(acceptedTakeover.length ? [[t('acc.takeover.label'), acceptedTakeover.map(entry => entry.title + (entry.reason ? '（' + t('acc.takeover.reason') + '：' + entry.reason + '）' : '')).join('；')]] : []),
         [t('acc.receiptRows.cleanup'), cleanupPending ? t('acc.receiptRows.pending') : t('acc.receiptRows.released')]
       ].map(([key, value], index) => h('div', { key: index, className: 'ddf-acc-kv' }, h('span', { className: 'k' }, key), h('span', { className: 'v' }, value))) : null
       const latestMsg = session?.latestMessage?.text && session.latestMessage.messageId !== request?.messageId
@@ -4277,7 +4398,7 @@ window.__ModuleLoader__.load({
             plan ? h('section', { 'data-task-list': '' },
               h('div', { className: 'ddf-board-section-head' }, h('h2', { className: 'ddf-board-section-title' }, t('view.boardTasks')), h('span', { className: 'ddf-board-section-note' }, fill(t('view.boardTaskCount'), { count: drawerTasks.length }))),
               h('div', { className: 'ddf-board-task-list' }, ...drawerTasks.map(task => h('details', { key: task.id, className: 'ddf-focus-task', open: detailsOpen && task.id === expandedTask },
-                h('summary', null, h('strong', null, task.title || task.id), h('span', null, t(task.status === 'queued' && (task.dependsOn ?? []).some(id => drawerTasks.some(other => other.id === id && other.status !== 'accepted')) ? 'accordion.dependency' : 'status.' + task.status))),
+                h('summary', null, h('strong', null, task.title || task.id), h('span', null, taskStatusLabel(t, task, plan))),
                 h(DashboardTaskCard, { t, task, plan, rootTask, onFix, artifactActions }))))) : null,
             h('p', { className: 'ddf-focus-record-note' }, t('view.boardReturned') + ' ' + returned + '/' + drawerTasks.length,
               plan?.activationBudget ? ' · ' + t('view.boardAttempts') + ' ' + plan.activationBudget.used + '/' + plan.activationBudget.limit : ''))))) : null

@@ -3888,3 +3888,219 @@ test('process panel flattens BoardDecision, removes duplicated decision rows and
   } finally { view.close(); f.close() }
 })
 
+test('coordinator takeover awaiting verification shows pending takeover label, reason and never claims accepted in zh or en', async () => {
+  const buildFixture = async (language) => {
+    const isEn = language === 'en'
+    const reason = isEn
+      ? 'Worker stopped on timeout; coordinator took over remaining edit and awaits test verification'
+      : '子代理超时停止，主控接管完成剩余修改，待运行实际验证'
+    const request = { messageId: 'takeover-review-req', text: isEn ? 'Finish API validation' : '完成接口校验修复' }
+    const plan = {
+      sessionId: 'session-current',
+      protocolVersion: 2,
+      source: request,
+      goal: request.text,
+      status: 'review',
+      tasks: [{
+        id: 't-takeover-review',
+        title: isEn ? 'API validation fix' : '接口校验修复',
+        status: 'review',
+        attempts: 1,
+        criteria: [isEn ? 'Validation rejects empty payload' : '空参数校验返回错误'],
+        acceptance: [{ criterionId: 'C1', evidence: 'execution', checks: [0] }],
+        checks: [],
+        outputs: ['src/validator.js'],
+        takeover: { by: 'coordinator', reason, at: 1700000001000 },
+      }],
+    }
+    const f = await sidebarFixture(undefined, {
+      language,
+      fetchState: async () => ({ ok: true, json: async () => structuredClone({
+        ok: true,
+        sessionId: plan.sessionId,
+        plans: [plan],
+        sessions: [{ sessionId: plan.sessionId, source: request }],
+      }) }),
+    })
+    return { f, plan, reason }
+  }
+
+  for (const language of ['zh', 'en']) {
+    const { f, plan, reason } = await buildFixture(language)
+    const view = f.mountView(plan.sessionId)
+    const dock = f.mountDock(plan.sessionId)
+    try {
+      await view.flush()
+      await dock.flush()
+      const conclusion = view.nodes('section').find(node => node.props?.['data-acceptance-conclusion'])
+      assert.equal(conclusion.props['data-acceptance-conclusion'], 'running')
+      assert.equal(conclusion.props['data-tone'], 'blue')
+      const conclusionText = flatten(conclusion)
+      const taskCard = view.nodes('details').find(node => node.props?.['data-acceptance-task'] === 't-takeover-review')
+      assert.ok(taskCard)
+      assert.equal(taskCard.props['data-takeover'], 'review')
+      const cardText = flatten(taskCard)
+      const takeoverBox = view.nodes('div').find(node => node.props?.['data-acceptance-takeover'] === 'review')
+      assert.ok(takeoverBox)
+      const pills = view.nodes('span').filter(node => node.props?.className === 'ddf-acc-pill')
+      assert.ok(pills.some(pill => pill.props['data-tone'] === 'amber'))
+
+      if (language === 'zh') {
+        assert.match(conclusionText, /已验收 0 \/ 1/)
+        assert.match(conclusionText, /主控已接管，待验证/)
+        assert.match(cardText, /主控已接管，待验证/)
+        assert.match(cardText, new RegExp(reason))
+        assert.match(cardText, /待验收|待验证/)
+        assert.doesNotMatch(cardText, /✓ 通过|主控接管，已验收/)
+        assert.doesNotMatch(conclusionText, /(?<!不计入)已完成|主控接管，已验收/)
+        assert.match(dock.text(), /主控已接管，待验证/)
+        assert.match(dock.text(), new RegExp(reason))
+      } else {
+        assert.match(conclusionText, /Coordinator takeover, awaiting verification/)
+        assert.match(cardText, /Coordinator takeover, awaiting verification/)
+        assert.match(cardText, /Takeover reason/)
+        assert.match(cardText, new RegExp(reason))
+        assert.match(cardText, /Awaiting acceptance|Awaiting verification/)
+        assert.doesNotMatch(cardText, /✓ Passed|Accepted \(coordinator takeover\)/)
+        assert.doesNotMatch(conclusionText, /Accepted \(coordinator takeover\)/)
+        assert.match(dock.text(), /Coordinator takeover, awaiting verification/)
+        assert.doesNotMatch(view.text(), /[\u4e00-\u9fa5]/)
+      }
+    } finally {
+      view.close()
+      dock.close()
+      f.close()
+    }
+  }
+})
+
+test('coordinator takeover accepted shows takeover status, reason, real verification evidence and deliverable markers in zh and en', async () => {
+  for (const language of ['zh', 'en']) {
+    const isEn = language === 'en'
+    const reason = isEn
+      ? 'Coordinator took over after worker cancellation and verified all unit tests'
+      : '子代理取消后由主控接管补齐实现并完成实测验证'
+    const summaryText = isEn ? 'All 12 unit tests passed' : '12 个单元测试全部通过'
+    const findingText = isEn ? 'Coordinator verified all 12 unit tests pass' : '主控已实测确认 12 个单元测试通过'
+    const request = { messageId: 'takeover-acc-req', text: isEn ? 'Implement service fix' : '修复服务接口并验证' }
+    const task = {
+      id: 't-takeover-acc',
+      title: isEn ? 'Service implementation' : '服务接口修复',
+      status: 'accepted',
+      attempts: 1,
+      criteria: [isEn ? 'Unit tests pass after fix' : '修复后单元测试全部通过'],
+      acceptance: [{ criterionId: 'C1', evidence: 'execution', checks: [0] }],
+      checks: [{ tool: 'pwsh', result: { passed: true, attempt: 1, callId: 'verify-takeover-1', at: 1700000002000, summary: summaryText } }],
+      outputs: ['src/service.js'],
+      takeover: { by: 'coordinator', reason, at: 1700000001500 },
+      review: {
+        findings: [{ criterion: 0, status: 'pass', finding: findingText, evidence: ['verify-takeover-1'] }],
+        at: 1700000002500,
+      },
+    }
+    const plan = {
+      sessionId: 'session-current',
+      protocolVersion: 2,
+      source: request,
+      goal: request.text,
+      status: 'accepted',
+      tasks: [task],
+      completion: {
+        id: 'rcpt-takeover',
+        at: 1700000003000,
+        outcome: 'completed',
+        accepted: 1,
+        total: 1,
+        deliverables: [{
+          taskId: task.id,
+          title: task.title,
+          paths: ['src/service.js'],
+          takeover: true,
+          takeoverReason: reason,
+        }],
+        evidence: ['verify-takeover-1'],
+        remaining: [],
+      },
+    }
+    const copied = []
+    const f = await sidebarFixture(undefined, {
+      language,
+      clipboard: async text => { copied.push(text) },
+      fetchState: async () => ({ ok: true, json: async () => structuredClone({
+        ok: true,
+        sessionId: plan.sessionId,
+        plans: [plan],
+        sessions: [{ sessionId: plan.sessionId, source: request }],
+      }) }),
+    })
+    const view = f.mountView(plan.sessionId)
+    const notice = f.mountNotice(plan.sessionId)
+    try {
+      await view.flush()
+      await notice.flush()
+      assert.match(notice.text(), isEn ? /Coordinator takeover/ : /主控接管/)
+      assert.match(notice.text(), new RegExp(reason))
+      assert.match(notice.text(), /src\/service\.js/)
+      const conclusion = view.nodes('section').find(node => node.props?.['data-acceptance-conclusion'])
+      assert.equal(conclusion.props['data-acceptance-conclusion'], 'completed')
+      assert.equal(conclusion.props['data-tone'], 'green')
+      const conclusionText = flatten(conclusion)
+      const taskCard = view.nodes('details').find(node => node.props?.['data-acceptance-task'] === 't-takeover-acc')
+      assert.ok(taskCard)
+      assert.equal(taskCard.props['data-takeover'], 'accepted')
+      const cardText = flatten(taskCard)
+      const takeoverBox = view.nodes('div').find(node => node.props?.['data-acceptance-takeover'] === 'accepted')
+      assert.ok(takeoverBox)
+
+      if (language === 'zh') {
+        assert.match(conclusionText, /已完成/)
+        assert.match(conclusionText, /主控接管/)
+        assert.match(conclusionText, new RegExp(reason))
+        assert.match(cardText, /主控接管，已验收/)
+        assert.match(cardText, new RegExp(reason))
+        assert.match(cardText, /pwsh.*检查成功.*12 个单元测试全部通过/)
+        assert.match(cardText, /✓ 通过/)
+        assert.doesNotMatch(cardText, /待验收|待验证/)
+      } else {
+        assert.match(conclusionText, /Completed/)
+        assert.match(conclusionText, /Coordinator takeover/)
+        assert.match(conclusionText, new RegExp(reason))
+        assert.match(cardText, /Accepted \(coordinator takeover\)/)
+        assert.match(cardText, /Takeover reason/)
+        assert.match(cardText, new RegExp(reason))
+        assert.match(cardText, /pwsh.*Check succeeded.*All 12 unit tests passed/)
+        assert.match(cardText, /✓ Passed/)
+        assert.doesNotMatch(cardText, /Awaiting acceptance|Awaiting verification/)
+        assert.doesNotMatch(view.text(), /[\u4e00-\u9fa5]/)
+      }
+
+      view.nodes('button').find(node => node.props?.['data-acceptance-tab'] === 'files').props.onClick()
+      await view.flush()
+      const filesText = flatten(acceptancePanel(view, 'files'))
+      assert.match(filesText, /src\/service\.js|service\.js/)
+      assert.match(filesText, new RegExp(reason))
+      assert.match(filesText, isEn ? /Coordinator takeover/ : /主控接管/)
+
+      view.nodes('button').find(node => node.props?.['data-acceptance-tab'] === 'evidence').props.onClick()
+      await view.flush()
+      const evText = flatten(acceptancePanel(view, 'evidence'))
+      assert.match(evText, isEn ? /All 12 unit tests passed/ : /12 个单元测试全部通过/)
+      assert.ok(view.nodes('button').some(node => node.props?.['data-copy-evidence-id'] === 'verify-takeover-1'))
+
+      view.nodes('button').find(node => node.props?.['data-acceptance-tab'] === 'process').props.onClick()
+      await view.flush()
+      const processText = flatten(acceptancePanel(view, 'process'))
+      assert.match(processText, new RegExp(reason))
+
+      await view.nodes('button').find(node => node.props?.['data-copy-conclusion'] === '').props.onClick()
+      await view.flush()
+      assert.equal(copied.length, 1)
+      assert.match(copied[0], new RegExp(reason))
+      assert.match(copied[0], /verify-takeover-1/)
+    } finally {
+      view.close()
+      notice.close()
+      f.close()
+    }
+  }
+})

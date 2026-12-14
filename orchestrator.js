@@ -21,6 +21,7 @@ const COORDINATION_CONFLICT_TOOLS = new Set(['team_task_create', 'team_task_upda
 const COORDINATOR_TOOLS = new Set(['delegation_models', 'delegation_decide', 'delegation_plan', 'delegation_run', 'delegation_wait', 'delegation_status', 'delegation_inspect', 'delegation_execute', 'delegation_note', 'delegation_verify', 'delegation_review', 'delegation_audit', 'delegation_control', 'delegation_cancel'])
 const EXECUTOR_TOOLS = new Set(['delegation_checkpoint', 'delegation_report'])
 const ARGUMENT_RECOVERY_LIMIT = 2
+const REPORT_VALIDATION_LIMIT = 4
 const REVIEW_TOOLS = new Set(['read', 'grep', 'glob', ...EXECUTOR_TOOLS])
 const FILE_WRITES = new Set(['write', 'edit', 'apply_patch', 'multi_edit', 'notebook_edit', 'str_replace_editor'])
 const CHILD_CLEANUP_BLOCK = '[DSH Agentrix] 旧子代理正在停止或等待清理，已暂停模型和工具调用。'
@@ -50,7 +51,12 @@ const targetKey = (plan, task) => `${plan.sessionId}:${task.id}${task.role === '
 const clone = value => JSON.parse(JSON.stringify(value))
 const brief = (value, limit = 3000) => String(value ?? '').slice(0, limit)
 const textOf = content => (content ?? []).filter(block => block?.type === 'text').map(block => block.text).join('\n')
-const messageOf = error => brief(error?.message ?? error)
+const messageOf = (error, depth = 0) => {
+  const base = brief(error?.message ?? error)
+  if (depth >= 3 || !error || typeof error !== 'object' || error.cause === undefined || error.cause === null || error.cause === error) return base
+  const cause = messageOf(error.cause, depth + 1)
+  return cause && cause !== base && !base.includes(cause) ? brief(`${base}：${cause}`) : base
+}
 const isServiceIssue = issue => ['MODEL_SERVICE_QUOTA', 'MODEL_SERVICE_RATE_LIMIT', 'MODEL_SERVICE_REQUEST_REFUSED'].includes(issue?.code)
 const criteriaOf = task => task.criteria.map((text, criterion) => {
   const id = 'C' + (criterion + 1), acceptance = task.acceptance?.find(item => item.criterionId === id)
@@ -123,9 +129,31 @@ function compactSupervision(state) {
     ...(state.steerPending !== undefined ? { steerPending: state.steerPending } : {}),
     ...(state.lastStreamError ? { lastStreamError: state.lastStreamError } : {}) }
 }
-function compactTask(task) {
+function compactTask(task, { foldAccepted = true } = {}) {
+  if (foldAccepted && task.status === 'accepted') {
+    return {
+      id: task.id,
+      title: task.title,
+      status: task.status,
+      attempts: task.attempts,
+      reviewPolicy: task.reviewPolicy ?? null,
+      summary: brief(task.execution?.summary, 300),
+      reportPath: task.execution?.reportPath,
+      ...(task.execution?.concerns?.length ? { concerns: task.execution.concerns } : {}),
+      ...(task.takeover ? { takeover: clone(task.takeover) } : {}),
+      ...(task.audit ? {
+        audit: {
+          status: task.audit.status,
+          specVerdict: task.audit.specVerdict,
+          qualityVerdict: task.audit.qualityVerdict,
+          reportPath: task.audit.execution?.reportPath,
+        },
+      } : {}),
+    }
+  }
   return { id: task.id, title: task.title, status: task.status, attempts: task.attempts,
     reviewPolicy: task.reviewPolicy ?? null, reviewReason: task.reviewReason ?? null,
+    ...(task.takeover ? { takeover: clone(task.takeover) } : {}),
     ...(task.criteria ? { criteria: criteriaOf(task) } : {}),
     model: task.modelRoute?.actual ?? task.modelRoute?.requested ?? task.model, authorization: task.modelRoute?.authorization ?? null, issue: task.issue,
     summary: brief(task.execution?.summary, 300), reportPath: task.execution?.reportPath,
@@ -143,13 +171,17 @@ function compactTask(task) {
       ...(task.audit.supervision ? { supervision: compactSupervision(task.audit.supervision) } : {}),
       reportPath: task.audit.execution?.reportPath, concerns: task.audit.execution?.concerns ?? [], specVerdict: task.audit.specVerdict, qualityVerdict: task.audit.qualityVerdict } } : {}) }
 }
-function compactResult(value) {
+function compactCoverage(coverage) {
+  if (!coverage || typeof coverage !== 'object' || !Array.isArray(coverage.items)) return coverage
+  return { ...coverage, items: coverage.items.filter(item => item.status !== 'pass') }
+}
+function compactResult(value, { preserveTask = false } = {}) {
   const result = { ...value }
   if (value.context) result.context = compactContext(value.context)
   if (value.source) result.source = compactMessage(value.source)
   if (value.pendingMessages) result.pendingMessages = value.pendingMessages.map(compactMessage)
   if (value.plan) result.plan = { sessionId: value.plan.sessionId, goal: brief(value.plan.goal, 300), status: value.plan.status,
-    decision: value.plan.decision, coverage: value.plan.coverage, nextAction: value.plan.nextAction, pendingMessages: value.plan.pendingMessages?.map(compactMessage),
+    decision: value.plan.decision, coverage: compactCoverage(value.plan.coverage), nextAction: value.plan.nextAction, pendingMessages: value.plan.pendingMessages?.map(compactMessage),
     activationBudget: value.plan.activationBudget, dispatchWait: value.plan.dispatchWait,
     interruption: value.plan.interruption,
     ...(value.plan.coordinatorCommand ? { coordinatorCommand: {
@@ -161,8 +193,8 @@ function compactResult(value) {
     coordinatorIssue: value.plan.coordinatorIssue, coordinationIssue: value.plan.coordinationIssue, messageResolution: value.plan.messageResolution,
     ...(value.plan.delivery ? { delivery: { status: value.plan.delivery.status, messageId: value.plan.delivery.messageId, error: value.plan.delivery.error } } : {}),
     inputs: (value.plan.inputs ?? []).filter(input => ['queued', 'received'].includes(input.status)).map(input => ({ id: input.id, text: brief(input.text, 400), status: input.status })),
-    tasks: value.plan.tasks.map(compactTask) }
-  if (value.task) result.task = compactTask(value.task)
+    tasks: value.plan.tasks.map(task => compactTask(task)) }
+  if (value.task) result.task = compactTask(value.task, { foldAccepted: !preserveTask })
   if (value.audit) result.audit = compactTask(value.audit)
   return result
 }
@@ -300,11 +332,11 @@ function validatePlan(args, stored = false) {
     if (!['routine', 'complex'].includes(input.complexity)) issues.push({ location: label + '.complexity', message: 'complexity 只能是 routine 或 complex' })
     else complexity = input.complexity
     let review = {}
-    if (input.reviewPolicy === undefined) {
+    if (stored && input.reviewPolicy === undefined) {
       if (input.reviewReason !== undefined) issues.push({ location: label + '.reviewReason', message: '审查依据必须同时提供 reviewPolicy' })
     } else {
       const policyValid = ['coordinator', 'independent'].includes(input.reviewPolicy)
-      if (!policyValid) issues.push({ location: label + '.reviewPolicy', message: 'reviewPolicy 只能是 coordinator 或 independent' })
+      if (!policyValid) issues.push({ location: label + '.reviewPolicy', message: 'reviewPolicy 必填，只能是 coordinator 或 independent' })
       const reason = readValidated(issues, label + '.reviewReason', () => requireText(input.reviewReason, '审查依据', 1000), '')
       if (policyValid && reason.valid) review = { reviewPolicy: input.reviewPolicy, reviewReason: reason.value }
     }
@@ -465,14 +497,15 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
   const noteRequests = new Map(), noteWrites = new Map()
   const stagedResults = new Map(), pendingTransports = new Map(), committing = new Map()
   const deliveryWrites = new WeakMap()
-  const waitingParents = new Map()
+  const waitingParents = new Map(), lastInstantWaits = new Map()
   const verifyingTasks = new WeakSet()
   const acceptanceChecks = new WeakSet()
   const preparingAcceptance = new WeakSet()
   const coordinatorCommands = new Map()
   const shellInvocations = new Map(), shellFinalizations = new Map()
   const coordinationFailures = new Set(), coordinationCalls = new Map(), coordinationRestrictions = new Map()
-  const toolDefinitions = new Map(), reportSchemas = new Map()
+  const reportSchemas = new Map(), strictPermittedTools = new Map()
+  const toolDefinitions = new Map()
   const inboxes = new Map(), currentRequests = new WeakMap()
   const isSteerPending = task => inboxes.get(task.childId)?.['next-step']?.includes(task.supervision?.lastCorrection?.messageId) ?? false
   const canStop = '可继续等待，或用 delegation_control({action:"stop", taskId, reason}) 止损，缩小步骤后 retry 或由主控接手。'
@@ -687,6 +720,31 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     stopCleanups.set(task, operation)
     try { return await operation } finally { stopCleanups.delete(task) }
   }
+  async function stopAuditTarget(plan, task, parent, reason) {
+    const audit = task.audit
+    if (!audit || !['queued', ...LIVE].includes(audit.status)) throw new Error('当前没有排队或运行中的独立审查可停止')
+    audit.stop = { reason, source: 'coordinator', at: Date.now(), previousStatus: audit.status }
+    audit.status = 'cancelled'
+    const key = targetKey(plan, audit), handle = live.get(key)
+    if (handle) {
+      audit.recovered = true
+      clearTaskTimers(handle)
+      handle.controller.abort(new Error('独立审查已停止：' + reason))
+      const releaseError = await releaseChild(handle, audit)
+      if (releaseError) {
+        audit.release = { status: 'failed', at: Date.now(), error: messageOf(releaseError) }
+        remember(plan, 'task.cleanup_failed', '独立审查停止已请求，资源清理未完成：' + messageOf(releaseError), audit, { release: clone(audit.release) })
+        await save()
+        throw releaseError
+      }
+      if (live.get(key) === handle) live.delete(key)
+      expectedRoutes.delete(audit.childId)
+      handle.done.resolve()
+    }
+    audit.recovered = false
+    remember(plan, 'task.audit_stopped', '主 Agent 已停止独立审查：' + reason, audit, { stop: audit.stop })
+    waitingParents.get(plan.sessionId)?.wake.resolve()
+  }
   function runtimeMessage(plan, text, kind = 'delegation-recovery') {
     return { id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind, planId: plan.archive.id } }
   }
@@ -772,6 +830,31 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     const interrupted = review.filter(task => task.checks.some(checkInterrupted))
     if (interrupted.length) return { type: 'handle_failure', taskIds: interrupted.map(task => task.id),
       message: '有检查已中断、取消或确实超时。确认原命令已结束后，用 delegation_verify 指定 checkIndex 重验；无需让执行者返工。' }
+    const auditBlocked = review.filter(task => requiresAudit(task) && task.audit && ['blocked', 'failed', 'cancelled'].includes(task.audit.status))
+    if (auditBlocked.length) {
+      const maxAttempts = getConfig().maxAttempts
+      const details = auditBlocked.map(task => {
+        const audit = task.audit
+        const remaining = Math.max(0, maxAttempts - (audit.attempts ?? 0))
+        const draft = audit.report ? `；已保留草稿，可用 delegation_status({taskId:"${task.id}",detail:"full"}) 读取 audit.report`
+          : audit.execution?.reportPath ? `；报告路径：${audit.execution.reportPath}` : ''
+        const reason = audit.error || audit.execution?.reason || audit.stop?.reason || audit.status
+        return `${task.id}（审查状态 ${audit.status}，原因：${brief(reason, 200)}，剩余可重试 ${remaining} 次${draft}）`
+      })
+      return {
+        type: 'handle_failure',
+        taskIds: auditBlocked.map(task => task.id),
+        message: '独立审查未通过或已中断：' + details.join('；') + '。请先核对原因与草稿，处理后用 delegation_audit({taskId,message}) 重试独立审查，或若有实测问题直接 delegation_review rework；在独立审查通过前不能 accept。',
+      }
+    }
+    const auditNeeded = review.filter(task => task.takeover && requiresAudit(task) && (!task.audit || task.audit.staleByTakeover))
+    if (auditNeeded.length) {
+      return {
+        type: 'audit',
+        taskIds: auditNeeded.map(task => task.id),
+        message: `已接管的高风险任务（${auditNeeded.map(task => task.id).join('、')}）已完成主控验证，请调用 delegation_audit({taskId}) 启动独立审查，通过后再 delegation_review 验收。`,
+      }
+    }
     if (review.length && !commandActive(plan.coordinatorCommand)) return { type: 'review', taskIds: review.map(task => task.id), message: review.some(task => task.checks.some(check => !check.result.passed))
       ? '验证已有失败结果，请核对原因并用具体证据决定返工；不能验收或原样反复验证。'
       : '按给出的 criterionId 和证据 ref 逐条 delegation_review。' + (review.some(task => task.execution?.status === 'DONE_WITH_CONCERNS')
@@ -780,29 +863,43 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     if (supervision.length) return { type: 'supervise', taskIds: [...new Set(supervision.map(task => task.id))],
       message: '核对阶段结论、工具证据与剩余要求，用 delegation_control steer 向原代理明确继续、纠偏或达标后提交报告；提醒不是验收，不停止或新开代理。' }
     if (plan.tasks.some(task => ['failed', 'blocked'].includes(task.status) || ['failed', 'blocked'].includes(task.audit?.status))) return { type: 'handle_failure', message: '核对真实失败原因，处理后再明确重试；不新开代理掩盖错误。' }
-    if (activeCommands(plan).length || targetsOf(plan).some(task => LIVE.includes(task.status)) || plan.autoDispatch && plan.tasks.some(task => task.status === 'queued' || task.pendingAcceptance || task.audit?.status === 'queued')) return {
+    if (hasRunningEventSource(plan) || plan.tasks.some(task => task.pendingAcceptance) || hasExternalDispatchWait(plan)) return {
       type: 'wait', message: '计划正在执行或自动推进，下一阶段会自动启动，无需再次 run。简短告知用户后调用 delegation_wait，或结束当前回复等待自动通知；不要轮询 status。',
+    }
+    const blockedByCancelled = plan.tasks.filter(task => task.status === 'queued' &&
+      task.dependsOn.some(id => taskOf(plan, id).status === 'cancelled'))
+    if (blockedByCancelled.length) return {
+      type: 'handle_failure',
+      taskIds: blockedByCancelled.map(task => task.id),
+      message: '前置依赖任务已停止/取消，后续队列任务无法自动派发；请对已取消任务使用 delegation_control retry 或 takeover，或取消当前计划。',
     }
     return { type: 'run', message: '用 delegation_run 启动当前已建立的计划。' }
   }
-  function selectInputs(plan, ids = []) {
+  function resolveInputs(plan, ids = []) {
     const selected = strings(ids, '补充消息编号', true)
     if (new Set(selected).size !== selected.length) throw new Error('补充消息编号重复')
     const invalid = message => { throw Object.assign(new Error(message), { inputRecovery: message }) }
-    const inputs = selected.map(id => {
+    return selected.map(id => {
       const input = (plan.inputs ?? []).find(input => input.id === id)
       const message = decisions.get(plan.sessionId)?.messages?.find(message => message.messageId === id)
       if (message?.withdrawn || input?.status === 'withdrawn') invalid(`补充消息 ${id} 已撤回，不能转交；请使用用户仍保留的消息编号`)
       if (input && !['queued', 'received'].includes(input.status)) invalid(`补充消息 ${id} 已${input.status === 'forwarded' ? '转交' : '处理'}，不要重复发送；新增要求请关联新的用户消息`)
-      if (input) return input
+      if (input) return { input, existing: true }
       if (!message) invalid(`补充消息 ${id} 不存在于本会话；请从 delegation_status 的当前消息记录读取真实编号`)
       if (!message.resolution) invalid(`补充消息 ${id} 尚未关联；请先用 delegation_decide 确认 relation，再同步补充或处理消息`)
       if (message.resolution.requestId !== plan.source?.messageId) invalid(`补充消息 ${id} 属于其他需求，不能转交给当前计划；请核对消息与任务的归属`)
       if (message.resolution.relation !== 'continue') invalid(`补充消息 ${id} 已关联为 ${message.resolution.relation}；若实际增加当前任务要求，请用 delegation_decide 的 relation:update 及具体理由更正后再转交`)
-      return { id, text: message.text, at: message.at, status: 'received', target: message.target }
+      return { input: { id, text: message.text, at: message.at, status: 'received', target: message.target }, existing: false }
     })
-    for (const input of inputs) if (!(plan.inputs ?? []).some(existing => existing.id === input.id)) (plan.inputs ??= []).push(input)
-    return inputs
+  }
+  function attachInputs(plan, resolved) {
+    return resolved.map(({ input, existing }) => {
+      if (!existing && !(plan.inputs ?? []).some(item => item.id === input.id)) (plan.inputs ??= []).push(input)
+      return (plan.inputs ?? []).find(item => item.id === input.id) ?? input
+    })
+  }
+  function selectInputs(plan, ids = []) {
+    return attachInputs(plan, resolveInputs(plan, ids))
   }
   function additionalCriteria(task, args, inputs) {
     const criteria = strings(args.additionalCriteria ?? [], '新增验收标准', true)
@@ -936,8 +1033,9 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
         notice.status = 'delivered'; delete notice.error; await save(); return
       }
       const owner = plan.tasks.find(item => item.id === task.id) ?? task
-      const text = `托管任务 ${task.id}${task.role === 'reviewer' ? ' 的独立审查' : ''} 已返回：${task.status}。${task.error || task.execution?.summary || ''}。无需 stop 清理。\n` +
-        JSON.stringify({ task: compactTask(owner), nextAction: nextAction(plan) })
+      const roleLabel = task.role === 'reviewer' ? '独立审查' : '执行者'
+      const summaryLine = `托管任务 ${task.id}${task.role === 'reviewer' ? ' 的独立审查' : ''}（${roleLabel}）已返回：${task.status}。${brief(task.error || task.execution?.summary || '', 300)}。无需 stop 清理。`
+      const text = `${summaryLine}\n` + JSON.stringify({ task: compactTask(owner), nextAction: nextAction(plan) })
       notice.attempts++; notice.status = 'pending'
       preparing = true
       await save()
@@ -945,7 +1043,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       preparing = false
       const waiter = waitingParents.get(plan.sessionId)
       if (waiter && !waiter.signal?.aborted) {
-        waiter.results.push({ text, task, notice }); waiter.wake.resolve()
+        waiter.results.push({ text: waiter.concise ? summaryLine : text, task, notice }); waiter.wake.resolve()
         return
       } else {
         const message = { ...runtimeMessage(plan, text, 'delegation-result'), id: notice.messageId }
@@ -982,12 +1080,13 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     const now = Date.now()
     for (const task of tasks) task.supervision.pending.deliveredAt = now
     const canStopTask = tasks.some(task => ['STEER_STALLED', 'STREAM_ERROR_RETRY'].includes(task.supervision.pending.code))
+    const hasReviewer = tasks.some(task => task.role === 'reviewer')
     const instruction = canStopTask ? '请用 delegation_status 核对进展和队列，再按各任务的提醒决定是否继续。\n'
       : tasks.every(task => task.supervision.pending.advisory)
-      ? '请按 delegation_status 的阶段结论与工具证据核对：原用户要求是否已满足、是否有新成果、是否重复检查。用 delegation_control steer 向原代理说明实际判断与下一步；有进展继续，达标后提交报告，有偏离则定向纠正。提醒不是验收，不因提醒停止或新开代理。\n'
+      ? `请按 delegation_status 的阶段结论与工具证据核对：原用户要求是否已满足、是否有新成果、是否重复检查。用 delegation_control steer${hasReviewer ? '（给独立审查者发核查指引须显式传 target:"reviewer"）' : ''} 向原代理说明实际判断与下一步；有进展继续，达标后提交报告，有偏离则定向纠正。提醒不是验收，不因提醒停止或新开代理。\n`
       : '执行中的任务出现重复故障，请读取 delegation_status 核对证据，并向原子代理给出具体纠正，不重复派发或代做实现。\n'
     agent.inject(runtimeMessage(plan, instruction +
-      tasks.map(task => `${task.id}（子会话 ${task.childId}）：${task.supervision.pending.reason}`).join('\n'), 'delegation-supervision'))
+      tasks.map(task => `${task.id}（${task.role === 'reviewer' ? '独立审查者' : '执行者'}，子会话 ${task.childId}）：${task.supervision.pending.reason}`).join('\n'), 'delegation-supervision'))
     return true
   }
   function requestSupervision(plan, task, handle, alert) {
@@ -1074,15 +1173,99 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     try { await Promise.race([...handles.map(handle => handle.done.promise), cancelled, wake]) }
     finally { signal?.removeEventListener('abort', abort) }
   }
-  async function waitForResults(plan, agent, signal) {
+  const activeWriteTasks = plan => [...plans.values()].flatMap(other => other.tasks
+    .filter(item => LIVE.includes(item.status) || live.has(targetKey(other, item)) ||
+      other === plan && !plan.completion && item.status === 'review')
+    .map(item => ({ item, cwd: other.cwd, plan: other })))
+  function findWriteConflict(plan, task, active = activeWriteTasks(plan)) {
+    const scopes = task.writes.map(value => writeScope(value, plan.cwd))
+    let conflictPaths = []
+    const blocker = active.find(({ item, cwd }) => {
+      const overlaps = item.writes.filter(value => scopes.some(scope => overlapScopes(scope, writeScope(value, cwd))))
+      if (!overlaps.length) return false
+      conflictPaths = [...new Set(overlaps)]
+      return true
+    })
+    return { blocker, conflictPaths }
+  }
+  function canDispatchNow(plan) {
+    if (!plan.autoDispatch || plan.cancelled || targetsOf(plan).some(task => task.recovered) || getConfig().enabled === false) return false
+    if (!service('agents')?.get(plan.sessionId)) return false
+    if (live.size >= getConfig().maxParallel) return false
+    if (activationBudget(plan, getConfig().maxActivations).remaining <= 0) return false
+    const active = activeWriteTasks(plan)
+    for (const owner of plan.tasks) {
+      const reviewer = owner.status === 'review' && owner.audit?.status === 'queued'
+      const task = reviewer ? owner.audit : owner
+      if (task.status !== 'queued') continue
+      if (!reviewer && !task.dependsOn.every(id => taskOf(plan, id).status === 'accepted')) continue
+      try {
+        if (!findWriteConflict(plan, task, active).blocker) return true
+      } catch { continue }
+    }
+    return false
+  }
+  const hasRunningEventSource = plan => activeCommands(plan).length > 0 ||
+    targetsOf(plan).some(task => LIVE.includes(task.status)) || canDispatchNow(plan)
+  function hasExternalDispatchWait(plan) {
+    if (!plan.autoDispatch || plan.cancelled || targetsOf(plan).some(task => task.recovered) || getConfig().enabled === false) return false
+    const active = activeWriteTasks(plan)
+    for (const owner of plan.tasks) {
+      const reviewer = owner.status === 'review' && owner.audit?.status === 'queued'
+      const task = reviewer ? owner.audit : owner
+      if (task.status !== 'queued') continue
+      if (!reviewer && !task.dependsOn.every(id => taskOf(plan, id).status === 'accepted')) continue
+      if (live.size >= getConfig().maxParallel && live.size > 0) return true
+      try {
+        const { blocker } = findWriteConflict(plan, task, active)
+        if (blocker && blocker.plan !== plan) return true
+      } catch { continue }
+    }
+    return false
+  }
+  function waitBlockedReason(plan, beforeAction) {
+    const reasons = []
+    const active = activeWriteTasks(plan)
+    for (const task of plan.tasks) {
+      if (task.status !== 'queued') continue
+      const unaccepted = task.dependsOn.map(id => taskOf(plan, id)).filter(dep => dep.status !== 'accepted')
+      if (unaccepted.length) {
+        reasons.push(`任务 ${task.id} 依赖未验收（${unaccepted.map(dep => `${dep.id}=${dep.status}`).join('、')}）`)
+        continue
+      }
+      try {
+        const { blocker, conflictPaths } = findWriteConflict(plan, task, active)
+        if (blocker) reasons.push(`任务 ${task.id} 与未验收/运行中任务 ${blocker.item.id}（${blocker.item.status}）存在写域冲突（${conflictPaths.join('、') || '未记录'}）`)
+      } catch {}
+    }
+    if (!reasons.length && plan.dispatchWait?.message) reasons.push(plan.dispatchWait.message)
+    if (!reasons.length && live.size >= getConfig().maxParallel && plan.tasks.some(t => t.status === 'queued')) {
+      reasons.push(`已达到全局并发上限（${live.size}/${getConfig().maxParallel}）`)
+    }
+    if (!reasons.length && activationBudget(plan, getConfig().maxActivations).remaining <= 0) {
+      reasons.push('计划激活预算已用尽')
+    }
+    if (!reasons.length && !plan.autoDispatch && plan.tasks.some(t => t.status === 'queued' || t.audit?.status === 'queued')) {
+      reasons.push('自动派发未开启或已暂停')
+    }
+    const reasonText = reasons.length ? `阻塞原因：${reasons.join('；')}。` : `当前优先动作：${beforeAction.type}。`
+    const nextHint = beforeAction.type === 'wait'
+      ? '当前正等待外部会话释放并发或写域资源，可改用不带参数的 delegation_wait() 等待，或先处理其他事项。'
+      : beforeAction.message
+    return `本次未阻塞等待（无运行中子代理、活跃命令或可立即派发的队列任务）。${reasonText}下一步：${nextHint}`
+  }
+  async function waitForResults(plan, agent, signal, { waitFor = 'any', concise = false, onWait } = {}) {
     if (waitingParents.has(agent.id)) throw new Error('当前主控已经在等待任务事件，不要并行重复等待。')
-    const waiter = { signal, wake: Promise.withResolvers(), results: [] }
+    const waiter = { signal, concise, wake: Promise.withResolvers(), results: [] }
     waitingParents.set(agent.id, waiter)
     try {
       while (!closed && !signal?.aborted && !plan.cancelled && !plan.wakeSuppressed) {
-        if (waiter.results.length || nextAction(plan).type !== 'wait' || pendingSupervision(plan).length) break
+        if (waitFor === 'running') {
+          if (waiter.results.length || pendingSupervision(plan).length || pendingMessages(plan.sessionId).length || !hasRunningEventSource(plan)) break
+        } else if (waiter.results.length || nextAction(plan).type !== 'wait' || pendingSupervision(plan).length) break
         const handles = [...live.values()].filter(handle => handle.planSessionId === agent.id)
         waiter.awaitingDispatch = !handles.length
+        onWait?.()
         const wake = waiter.wake
         await waitForWork(handles, signal, plan, wake.promise)
         if (waiter.wake === wake) waiter.wake = Promise.withResolvers()
@@ -1151,19 +1334,31 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     if (queuedInputs(plan).length) { await save(); return }
     if (deliverSupervision(plan, agent)) { await save(); return }
     const action = nextAction(plan)
+    const verifyInfraBlocked = isVerifyInfraBlocked(plan, action)
+    if (verifyInfraBlocked) {
+      finishPlan(plan, '主控验证调用异常，已停止自动续跑；交付物和证据保留，请先排查验证工具异常：' + plan.coordinationIssue.message)
+      plan.autoDispatch = false
+      await save(); return
+    }
     if (action.type === 'supervise' || action.type === 'handle_failure' &&
       plan.tasks.some(task => task.status === 'review' && task.checks.some(checkInterrupted))) return
     if (finishPlan(plan)) { await save(); return }
-    plan.recovery ??= { used: 0, limit: RECOVERY_LIMIT }
+    const TOTAL_RECOVERY_LIMIT = RECOVERY_LIMIT * 2
+    plan.recovery ??= { used: 0, limit: RECOVERY_LIMIT, totalUsed: 0, totalLimit: TOTAL_RECOVERY_LIMIT }
     const stage = completionStage(plan)
     if (plan.recovery.stage && plan.recovery.stage !== stage) plan.recovery.used = 0
     plan.recovery.stage = stage
-    if (plan.recovery.used >= RECOVERY_LIMIT) {
-      finishPlan(plan, '当前阶段两次自动补流程后仍未完成验收，已停止自动续跑；交付物和证据保留。')
+    const totalUsed = Number.isInteger(plan.recovery.totalUsed) ? plan.recovery.totalUsed : plan.recovery.used
+    if (plan.recovery.used >= RECOVERY_LIMIT || totalUsed >= TOTAL_RECOVERY_LIMIT) {
+      finishPlan(plan, totalUsed >= TOTAL_RECOVERY_LIMIT && plan.recovery.used < RECOVERY_LIMIT
+        ? `当前计划累计 ${TOTAL_RECOVERY_LIMIT} 次自动补流程后仍未完成验收，已停止自动续跑；交付物和证据保留。`
+        : '当前阶段两次自动补流程后仍未完成验收，已停止自动续跑；交付物和证据保留。')
       plan.autoDispatch = false
       await save(); return
     }
     plan.recovery.used++
+    plan.recovery.totalUsed = totalUsed + 1
+    plan.recovery.totalLimit = TOTAL_RECOVERY_LIMIT
     const missing = plan.tasks.filter(task => task.status !== 'accepted').map(task => `${task.id}：${incompleteReason(task)}`)
     remember(plan, 'plan.completion_recovery', `第 ${plan.recovery.used}/${RECOVERY_LIMIT} 次提醒原主控补齐验证和验收`)
     await save()
@@ -1254,6 +1449,8 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     const protectedTasks = plan.tasks.filter(task => task.writes.length && task.status !== 'accepted' &&
       (task.status !== 'cancelled' || task.recovered || task.checks.some(checkActive)))
     if (!protectedTasks.length) return
+    const blockingTasks = protectedTasks.filter(task => !task.takeover)
+    if (!blockingTasks.length) return
     if (isShell(exec.name)) return '[DSH Agentrix] 本次普通 Shell 命令未执行。' +
       (isCurrentPlan(plan) && !plan.cancelled ? MANAGED_READ_GUIDANCE : '原计划的产物仍受保护。可使用 read/grep/glob 查询，待原任务验收或清理完成后再执行 Shell。')
     const targets = fileWriteTargets(exec.name, exec.arguments)
@@ -1262,7 +1459,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     const cwd = exec.agent.session?.header?.cwd ?? plan.cwd
     try {
       const writes = targets.map(target => ({ root: normalizedPath(canonicalWrite(absolutePath(target, cwd))) }))
-      const conflict = protectedTasks.find(task => task.writes.some(value => {
+      const conflict = blockingTasks.find(task => task.writes.some(value => {
         const scope = writeScope(value, plan.cwd ?? cwd)
         return writes.some(target => overlapScopes(scope, target))
       }))
@@ -1294,7 +1491,17 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     issue.resolvedAt = Date.now()
     remember(plan, 'plan.coordination_resolved', '协作操作问题已随正确操作或任务进展解决', undefined, { callId: issue.callId, resolvedAt: issue.resolvedAt })
   }
-  function recordCoordinationFailure(exec, message, code = 'COORDINATION_OPERATION_FAILED', inputRecovery) {
+  function isVerifyInfraBlocked(plan, action) {
+    const issue = plan?.coordinationIssue
+    if (!issue || issue.resolvedAt || issue.tool !== 'delegation_verify' || issue.code !== 'VERIFY_INFRA_FAILED') return false
+    const target = issue.taskId ? plan.tasks.find(task => task.id === issue.taskId) : null
+    if (!target || target.status !== 'review' || (issue.attempt !== undefined && target.attempts !== issue.attempt)) return false
+    if (action?.type !== 'verify' && !(action?.type === 'handle_failure' && target.checks.some(checkInterrupted))) return false
+    if (Array.isArray(action.taskIds) && !action.taskIds.includes(target.id)) return false
+    return !plan.tasks.some(task => task.status === 'review' && task.checks.some(check =>
+      check.result?.attempt === task.attempts && !check.result.passed && !checkInterrupted(check)))
+  }
+  function recordCoordinationFailure(exec, message, code = 'COORDINATION_OPERATION_FAILED', inputRecovery, attempt, taskId) {
     const context = coordinationContext(exec.agent?.id)
     if (!context) return
     const { plan } = context, worker = plan.sessionId !== exec.agent.id
@@ -1302,9 +1509,10 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     if (exec.callId && (coordinationFailures.has(key) || plan.coordinationIssue?.callId === exec.callId && plan.coordinationIssue.agentId === exec.agent.id)) return
     if (exec.callId) coordinationFailures.add(key)
     if (coordinationFailures.size > 1024) coordinationFailures.delete(coordinationFailures.values().next().value)
-    const task = context.task ?? plan.tasks.find(item => item.id === exec.arguments?.taskId) ?? (plan.tasks.length === 1 ? plan.tasks[0] : null)
+    const targetId = taskId ?? exec.arguments?.taskId
+    const task = context.task ?? plan.tasks.find(item => item.id === targetId) ?? (plan.tasks.length === 1 ? plan.tasks[0] : null)
     plan.coordinationIssue = { code, tool: exec.name, callId: exec.callId ?? null, agentId: exec.agent.id, role: worker ? modelRole(task) : 'coordinator',
-      ...(task ? { taskId: task.id } : {}), message: brief(message, 1000),
+      ...(task ? { taskId: task.id } : {}), ...(attempt !== undefined ? { attempt } : {}), message: brief(message, 1000),
       nextAction: inputRecovery || (!worker && exec.name === 'delegation_control' && unresolvedInputs(plan).length
         ? '补充仍未处理；核对本次错误后用 delegation_control steer 同步给原执行者，并提供新增验收标准；纯答复用 acknowledge，不要跳过补充直接等待或验收。'
         : !worker && ['pwsh', 'bash'].includes(exec.name) && !allowsVerification(exec) && coordinatorWriteBlock(exec) ? MANAGED_READ_GUIDANCE : coordinationNext(plan, task, worker)), at: Date.now(),
@@ -1328,7 +1536,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     if (expected) return expected.task.role === 'reviewer' ? !REVIEW_TOOLS.has(name) : COORDINATOR_TOOLS.has(name) || conflictingTool(name, expected.task) || name === 'list_subagent_models'
     const header = agent.session?.header ?? service('sessions')?.get(agent.id)?.header ?? {}
     if (isSubagentHeader(header)) return false
-    if (strictCoordinator(agent) && strictBusinessTool(name)) return true
+    if (strictCoordinator(agent) && strictBusinessTool(name)) return !(strictPermittedTools.get(agent.id)?.get(name) > 0)
     const entry = decisions.get(agent.id)
     if (getConfig().mode !== 'auto' && !decisionCurrent(agent.id) && entry?.recoveryUsed >= 1 && entry.recoveryKey === decisionRecoveryKey(agent.id) &&
       (getConfig().gatedTools ?? []).includes(name)) return true
@@ -1344,27 +1552,39 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
   function refreshCoordinationTools(agent) {
     if (closed) return
     for (const target of agent ? [agent] : service('agents')?.list?.() ?? []) {
-      const role = getConfig().enabled === false ? null : expectedRoutes.get(target.id)?.task.role === 'reviewer' ? 'reviewer'
-        : expectedRoutes.has(target.id) ? 'worker' : null
+      const route = getConfig().enabled === false ? null : expectedRoutes.get(target.id)
+      const role = !route ? null : route.task.role === 'reviewer' ? 'reviewer' : 'worker'
+      const reReview = Boolean(role === 'reviewer' && route.handle?.owner?.reworkIds?.length)
+      const schemaKey = role ? `${role}${reReview ? ':rereview' : ''}` : null
       const schema = reportSchemas.get(target.id), definition = toolDefinitions.get('delegation_report')
-      if (schema?.agent !== target || schema?.role !== role) {
+      if (schema?.agent !== target || schema?.key !== schemaKey) {
         schema?.dispose(); reportSchemas.delete(target.id)
         if (role && definition && target.ctx?.tools?.register) {
           const properties = { ...definition.parameters.properties }
+          let required = [...definition.parameters.required]
           if (role === 'worker') for (const field of ['specVerdict', 'qualityVerdict', 'issues', 'resolutions']) delete properties[field]
           else {
-            for (const field of ['specVerdict', 'qualityVerdict']) properties[field] = { ...properties[field], description: 'status 为 DONE 或 DONE_WITH_CONCERNS 时必填；无法核查时报告 BLOCKED/NEEDS_CONTEXT 和 reason，不编造通过。' }
-            properties.issues = { ...properties.issues, description: '审查完成时必填；没有问题也必须传 []，不能省略。阻塞或缺资料时可省略。' }
+            for (const field of ['specVerdict', 'qualityVerdict']) properties[field] = { ...properties[field], description: '必填（pass 或 fail）。无法核查时将 status 设为 BLOCKED 或 NEEDS_CONTEXT 并填写 reason，此时此项填 fail 即可，不编造通过。' }
+            properties.issues = { ...properties.issues, description: '必填；没有问题也必须传 []，不能省略。' }
+            required = ['status', 'summary', 'report', 'specVerdict', 'qualityVerdict', 'issues']
+            if (reReview) {
+              properties.resolutions = { ...properties.resolutions, description: '本次为原问题复审：提交 DONE 或 DONE_WITH_CONCERNS 时必填，须逐条给出全部原问题编号的 ADDRESSED/NOT_ADDRESSED 结论及证据；提交 BLOCKED 或 NEEDS_CONTEXT 时可省略。' }
+            }
           }
-          reportSchemas.set(target.id, { agent: target, role, dispose: target.ctx.tools.register({ ...definition,
+          reportSchemas.set(target.id, { agent: target, role, key: schemaKey, dispose: target.ctx.tools.register({ ...definition,
             description: role === 'worker' ? '执行者提交正式报告。只填写执行结果、疑点或阻塞原因；不填写独立审查结论。成功后自动结束。'
-              : '独立审查者提交只读核查报告。完成时必须填写 specVerdict、qualityVerdict 和 issues；成功后自动结束。',
-            parameters: { ...definition.parameters, properties } }) })
+              : `独立审查者提交只读核查报告。必须填写 specVerdict、qualityVerdict、issues${reReview ? ' 和 resolutions' : ''}；成功后自动结束。`,
+            parameters: { ...definition.parameters, properties, required } }) })
         }
       }
       const previous = coordinationRestrictions.get(target.id)
+      const restrictable = typeof ctx.tools.names === 'function'
+        ? [...(ctx.tools.names(target)?.restrictable ?? [])]
+        : typeof ctx.tools.view === 'function'
+          ? [...(ctx.tools.view(target)?.restrictableNames ?? [])]
+          : []
       const names = target.ctx?.tools?.restrict
-        ? [...(ctx.tools.view?.(target)?.restrictableNames ?? [])].filter(name => unavailableTool(target, name)).sort() : []
+        ? restrictable.filter(name => name !== 'run_code' && unavailableTool(target, name)).sort() : []
       const key = JSON.stringify(names)
       if (previous?.agent === target && previous.key === key) continue
       previous?.dispose(); coordinationRestrictions.delete(target.id)
@@ -1383,6 +1603,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
   disposers.push(ctx.on('agent/disposed', ({ agent }) => {
     coordinationRestrictions.get(agent.id)?.dispose(); coordinationRestrictions.delete(agent.id)
     reportSchemas.get(agent.id)?.dispose(); reportSchemas.delete(agent.id)
+    strictPermittedTools.delete(agent.id); lastInstantWaits.delete(agent.id)
     coordinatorUsage.delete(agent.id); noteRequests.delete(agent.id); inboxes.delete(agent.id); truncatedOutputs.delete(agent.id)
   }, { global: true }))
   function guardCoordination(exec) {
@@ -1742,7 +1963,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     return task
   }
   function previousReportLinks({ reportPath, auditReportPath, archivePath }) {
-    return `前次执行报告：${reportPath}` +
+    return (reportPath ? `前次执行报告：${reportPath}` : '前次由主控接管实施（无执行报告文件）') +
       (auditReportPath ? `；前次独立审查报告：${auditReportPath}` : '') +
       (archivePath ? `；如需核对原任务完整约定，按需读取任务档案：${archivePath}` : '')
   }
@@ -1787,14 +2008,20 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     }
     appendIssues(owner, task.issues ?? [], 'reviewer')
   }
-  function auditPrompt(plan, task) {
+  function auditPrompt(plan, task, notePaths = []) {
     const { fixes, criteria } = taskPromptScope(task)
     return [
       '你是独立的只读审查者，同时核对需求符合性和代码质量。不要修改文件、执行命令或继续委派；主控负责实际运行验证。',
       `总目标：${plan.goal}`, `任务：${task.title}`, fixes ? `本次为原问题复审。${previousReportLinks(task.reworkContext)}；从本次修复报告定位修改，只按需读取原问题与修改附近的实际交付物，不重新全面调查。` : task.instructions, `边界：${task.scope}`,
       `可修改范围（仅用于核查越界）：${task.writes.join('、') || '无'}`, `交付物：${task.outputs.join('、')}`,
+      task.contextFiles?.length ? `关联参考文件（按需只读）：${task.contextFiles.join('、')}` : '',
+      notePaths.length ? `主控准备记录（按需只读）：${notePaths.join('、')}` : '',
+      ...plan.tasks.filter(item => task.dependsOn.includes(item.id)).map(item =>
+        `已验收前置任务 ${item.id}：${item.execution ? item.execution.summary + (item.execution.reportPath ? '；完整报告：' + item.execution.reportPath : '') : brief(item.report)}`),
       fixes ? '本次复查相关要求：' : '逐条验收要求：', ...criteria.map(item => `${item.id}（criterion=${item.criterion}）：${item.text}`),
-      `执行报告文件：${task.execution.reportPath}。报告是待核实的主张，必须读实际交付物核对；不要全库漫游。`,
+      task.execution?.reportPath
+        ? `执行报告文件：${task.execution.reportPath}。报告是待核实的主张，必须读实际交付物核对；不要全库漫游。`
+        : `本任务由主控接管实施（无子代理报告文件）${task.takeover?.reason ? '，接管说明：' + brief(task.takeover.reason, 400) : ''}。请直接读取实际交付物与修改范围核对要求；不要全库漫游。`,
       '测试通过不能代替需求满足；界面还原需核对原稿与同尺寸实际截图，缺少无法核实的证据必须报告问题，不能默认通过。',
       '结束前调用 delegation_report，提交 status、summary、完整 report，以及 specVerdict/qualityVerdict（pass 或 fail）和 issues。',
       '正式报告通过工具管线确认后自动结束；不使用 send_message 提交成果，也不再执行其他工具。',
@@ -1805,7 +2032,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
         '必须在 resolutions 中逐条返回原问题 id、status（ADDRESSED 或 NOT_ADDRESSED）、evidence 数组。新重要问题必须标 introducedByFix:true，并用证据说明本次修复如何引入。',
         JSON.stringify(task.issues.filter(issue => task.reworkIds.includes(issue.id))),
       ] : []),
-    ].join('\n')
+    ].filter(Boolean).join('\n')
   }
   function pauseAfterFailure(plan, task) {
     if (!plan.autoDispatch) return
@@ -1946,7 +2173,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     live.delete(handle.key)
     expectedRoutes.delete(task.childId)
     if (LIVE.includes(task.status)) {
-      if (!task.execution) task.report = textOf(result?.output).slice(0, 24000)
+      if (!task.execution) task.report = textOf(result?.output).slice(0, 24000) || task.report || ''
       const reported = result?.stopReason === 'completed' || result?.stopReason === 'max-tokens' && task.execution?.commitState === 'committed'
       task.status = !error && reported ? 'review' : error?.issue ? 'blocked' : 'failed'
       task.issue = error?.issue ?? null
@@ -2041,12 +2268,17 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     try { return inspect() }
     finally { refreshCoordinationTools(parent) }
   }
+  function listToolDefinitions(parent, toolSet) {
+    if (typeof ctx.tools.schemas === 'function') return ctx.tools.schemas(parent, strictCoordinator(parent) ? undefined : toolSet)
+    if (typeof ctx.tools.getAll === 'function') return ctx.tools.getAll(parent)
+    return undefined
+  }
   function checkSchemas(parent, toolSet) {
-    return withCoordinatorTools(parent, () => ctx.tools.schemas?.(parent, strictCoordinator(parent) ? undefined : toolSet))
+    return withCoordinatorTools(parent, () => listToolDefinitions(parent, toolSet))
   }
   function checkGuidance(sessionId) {
     const parent = service('agents')?.get(sessionId)
-    if (!parent || typeof ctx.tools.schemas !== 'function') return ''
+    if (!parent || (typeof ctx.tools.schemas !== 'function' && typeof ctx.tools.getAll !== 'function')) return ''
     const contracts = checkSchemas(parent).filter(tool => CHECK_TOOLS.includes(tool.name) && tool.parameters).map(tool => {
       const required = tool.parameters.required ?? Object.entries(tool.parameters.properties ?? {}).filter(([, field]) => field?.required === true).map(([name]) => name)
       return tool.name + ' 必填：' + (required.map(name => name + (tool.parameters.properties?.[name]?.type ? ':' + tool.parameters.properties[name].type : '')).join('、') || '无')
@@ -2187,11 +2419,11 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       startSupervision(task, task.startedAt, timeoutMinutes * 60_000)
       expectedRoutes.set(task.childId, { plan, task, handle, config: clone(resolved) })
       await save()
-      const notePaths = reviewer ? [] : await existingNotePaths(plan)
+      const notePaths = await existingNotePaths(plan)
       handle.controller.signal.throwIfAborted()
       requireModelAuthorization(parent, selected, modelRole(task))
       const request = { parent, ...(plan.cwd ? { cwd: plan.cwd } : {}),
-        prompt: [{ type: 'text', text: reviewer ? auditPrompt(plan, owner) : workerPrompt(plan, task, notePaths) }], agentOptions: clone(resolved),
+        prompt: [{ type: 'text', text: reviewer ? auditPrompt(plan, owner, notePaths) : workerPrompt(plan, task, notePaths) }], agentOptions: clone(resolved),
         maxDepth: subagents.resolveMaxDepth?.() ?? 1 }
       handle.receipt = await subagents.startActivation({
         provider: 'spawn', childId: task.childId, label: task.title, delivery: task.protocolVersion >= 2 ? 'caller' : 'parent', signal: handle.controller.signal,
@@ -2270,23 +2502,11 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
             waitChanged = true
             break
           }
-          // A persisted review task is evidence awaiting coordination, not an active writer. Keep the
-          // same-plan review reservation so verification cannot race another writer, but never let a
-          // finished or interrupted plan from another session reserve its old write paths.
-          const active = [...plans.values()].flatMap(other => other.tasks
-            .filter(item => LIVE.includes(item.status) || live.has(targetKey(other, item)) ||
-              other === plan && !plan.completion && item.status === 'review')
-            .map(item => ({ item, cwd: other.cwd, plan: other })))
+          const active = activeWriteTasks(plan)
           let blocker
           let conflictPaths = []
           try {
-            const scopes = task.writes.map(value => writeScope(value, plan.cwd))
-            blocker = active.find(({ item, cwd }) => {
-              const overlaps = item.writes.filter(value => scopes.some(scope => overlapScopes(scope, writeScope(value, cwd))))
-              if (!overlaps.length) return false
-              conflictPaths = [...new Set(overlaps)]
-              return true
-            })
+            ({ blocker, conflictPaths } = findWriteConflict(plan, task, active))
           } catch (error) {
             task.status = 'blocked'; task.error = '无法确认任务写入路径：' + messageOf(error)
             remember(plan, 'task.blocked', task.error, task)
@@ -2336,8 +2556,12 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
           normalizedPath(path.resolve(cwd ?? '', value)) === normalizedPath(targetPath))
         if (output) {
           task.supervision.lastProgress.summary = '已修改声明的交付文件，内容尚待验证：' + brief(output, 300)
-          requestSupervision(childPlan, task, handle, { code: 'PROGRESS_REVIEW', advisory: true, reviewKey: 'implementation',
-            reason: task.supervision.lastProgress.summary + '。请核对当前成果与剩余要求，必要检查达标后及时提交报告；这不代表任务已完成。', evidence: [exec.callId] })
+          // Only wake early for single-deliverable tasks (e.g. a single draft); multi-output coding tasks
+          // would otherwise interrupt the coordinator as soon as the first file (such as a router stub) lands.
+          if ((task.outputs?.length ?? 0) === 1) {
+            requestSupervision(childPlan, task, handle, { code: 'PROGRESS_REVIEW', advisory: true, reviewKey: 'implementation',
+              reason: task.supervision.lastProgress.summary + '。请核对当前成果与剩余要求，必要检查达标后及时提交报告；这不代表任务已完成。', evidence: [exec.callId] })
+          }
         }
       }
       if (handle) scheduleSupervision(childPlan, task, handle)
@@ -2572,35 +2796,85 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
   }
   async function executePermitted(parent, tool, args, exec, callId = `delegation-check-${randomUUID()}`) {
     permits.set(callId, { agent: parent, tool, arguments: JSON.stringify(args) })
+    let strictUnmasked = false
     try {
       let toolSet = exec.toolSet
-      if (strictCoordinator(parent) && coordinationRestrictions.get(parent.id)?.names.includes(tool) && ctx.tools.view) {
-        const lookup = () => {
-          const view = ctx.tools.view(parent)
-          return { definition: view.visible.get(tool), registration: view.registrations.get(tool) }
+      if (strictCoordinator(parent) && strictBusinessTool(tool)) {
+        if (typeof ctx.tools.view === 'function') {
+          const lookup = () => {
+            const view = ctx.tools.view(parent)
+            return { definition: view.visible.get(tool), registration: view.registrations.get(tool) }
+          }
+          const admitted = withCoordinatorTools(parent, lookup)
+          if (!admitted.definition || admitted.registration?.when) {
+            throw Object.assign(new Error(`验证工具 ${tool} 当前不可用或要求宿主的条件授权，不能绕过该限制`), { preDispatch: true })
+          }
+          // This separate internal call admits exactly one check tool. The model's
+          // frozen tool set is unchanged, and the guard still checks its exact permit.
+          toolSet = { view(scope) {
+            const current = withCoordinatorTools(parent, lookup)
+            return new Map(scope === parent && allowsVerification({ callId, agent: parent, name: tool, arguments: args }) &&
+              current.definition === admitted.definition && current.registration === admitted.registration ? [[tool, admitted.definition]] : [])
+          } }
+        } else {
+          const admitted = withCoordinatorTools(parent, () => ({
+            definition: ctx.tools.get?.(tool, parent),
+            registration: ctx.tools.registered?.(tool, parent),
+          }))
+          if (!admitted.definition || admitted.registration?.when) {
+            throw Object.assign(new Error(`验证工具 ${tool} 当前不可用或要求宿主的条件授权，不能绕过该限制`), { preDispatch: true })
+          }
+          let counts = strictPermittedTools.get(parent.id)
+          if (!counts) { counts = new Map(); strictPermittedTools.set(parent.id, counts) }
+          counts.set(tool, (counts.get(tool) ?? 0) + 1)
+          strictUnmasked = true
+          refreshCoordinationTools(parent)
         }
-        const admitted = withCoordinatorTools(parent, lookup)
-        if (!admitted.definition || admitted.registration?.when) throw new Error(`验证工具 ${tool} 当前不可用或要求宿主的条件授权，不能绕过该限制`)
-        // This separate internal call admits exactly one check tool. The model's
-        // frozen tool set is unchanged, and the guard still checks its exact permit.
-        toolSet = { view(scope) {
-          const current = withCoordinatorTools(parent, lookup)
-          return new Map(scope === parent && allowsVerification({ callId, agent: parent, name: tool, arguments: args }) &&
-            current.definition === admitted.definition && current.registration === admitted.registration ? [[tool, admitted.definition]] : [])
-        } }
       }
+      const signal = exec.signal ?? new AbortController().signal
+      signal.throwIfAborted?.()
       const invocation = { name: tool, arguments: clone(args), callId,
         rootCallId: exec.rootCallId ?? exec.callId, parent: exec.token, agent: parent,
         ...(toolSet ? { toolSet } : {}),
         signal: exec.signal }
       // Current DSH dispatches complete batches, including a single verification call.
-      const result = typeof ctx.tools.selectExecutor === 'function'
-        ? (await ctx.tools.execute({ calls: [{ id: callId, name: tool, arguments: JSON.stringify(args) }],
-          agent: parent, ...(toolSet ? { toolSet } : {}), signal: invocation.signal })).results.find(item => item.callId === callId)?.result
-        : await ctx.tools.execute(invocation)
+      const batchExecutor = typeof ctx.tools.selectExecutor === 'function' ||
+        typeof ctx.tools.selectRoot === 'function' ||
+        typeof ctx.tools.names === 'function'
+      let result
+      try {
+        result = batchExecutor
+          ? (await ctx.tools.execute({ calls: [{ type: 'tool-call', id: callId, name: tool, arguments: JSON.stringify(args) }],
+            agent: parent, ...(toolSet ? { toolSet } : {}), signal })).results.find(item => item.callId === callId)?.result
+          : await ctx.tools.execute(invocation)
+      } catch (error) {
+        const detailed = messageOf(error)
+        if (error && typeof error === 'object' && detailed && detailed !== error.message) {
+          const wrapped = new Error(detailed, { cause: error })
+          for (const [key, value] of Object.entries(error)) {
+            if (!['message', 'stack', 'cause'].includes(key)) wrapped[key] = value
+          }
+          if (typeof error.name === 'string' && error.name !== 'Error') wrapped.name = error.name
+          if (error.code !== undefined) wrapped.code = error.code
+          if (error.partial !== undefined) wrapped.partial = error.partial
+          throw wrapped
+        }
+        throw error
+      }
       if (!result) throw new Error('DSH 未返回本次工具执行结果，不能据此判断成功')
       return { result, callId }
-    } finally { permits.delete(callId) }
+    } finally {
+      permits.delete(callId)
+      if (strictUnmasked) {
+        const counts = strictPermittedTools.get(parent.id)
+        if (counts) {
+          const remaining = (counts.get(tool) ?? 1) - 1
+          if (remaining > 0) counts.set(tool, remaining); else counts.delete(tool)
+          if (!counts.size) strictPermittedTools.delete(parent.id)
+        }
+        refreshCoordinationTools(parent)
+      }
+    }
   }
   const commandLabels = { passed: '通过', failed: '失败', timed_out: '执行超时', cancelled: '已取消', interrupted: '已中断' }
   const pendingCommand = command => ({ status: command.status, passed: null, callId: command.callId,
@@ -2796,17 +3070,8 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     const controller = new AbortController(), done = Promise.withResolvers()
     const signal = exec.signal ? AbortSignal.any([exec.signal, controller.signal]) : controller.signal
     shellInvocations.set(command.callId, { controller, settled: done.promise })
-    try {
-      if (check) {
-        const artifacts = await snapshotArtifacts(task.outputs, plan.cwd)
-        command.artifactDigest = artifacts.digest
-      }
-      remember(plan, check ? 'task.verification_started' : 'plan.coordinator_command_started',
-        check ? '开始执行验收命令：' + command.tool : '主控开始在独立范围执行命令', task,
-        { callId: command.callId, tool: command.tool, workdir: command.workdir, writes: command.writes })
-      await save()
-      signal.throwIfAborted()
-      const { result } = await executePermitted(parent, command.tool, args, { ...exec, signal }, command.callId)
+    let dispatched = false
+    const settleInvocationResult = async result => {
       const value = result.value
       if (!result.isError && ['background', 'promoted'].includes(value?.kind) && typeof value.jobId === 'string' &&
         (!command.jobId || command.jobId === value.jobId)) {
@@ -2828,9 +3093,52 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       const finalized = await finalizeCommand(plan, binding, outcome, { output })
       if (signal.aborted || plan.cancelled) throw new Error('命令已取消，本次结果不登记为成功')
       return finalized
+    }
+    try {
+      if (check) {
+        const artifacts = await snapshotArtifacts(task.outputs, plan.cwd)
+        command.artifactDigest = artifacts.digest
+      }
+      remember(plan, check ? 'task.verification_started' : 'plan.coordinator_command_started',
+        check ? '开始执行验收命令：' + command.tool : '主控开始在独立范围执行命令', task,
+        { callId: command.callId, tool: command.tool, workdir: command.workdir, writes: command.writes })
+      await save()
+      signal.throwIfAborted()
+      dispatched = true
+      const { result } = await executePermitted(parent, command.tool, args, { ...exec, signal }, command.callId)
+      return await settleInvocationResult(result)
     } catch (error) {
-      if (commandActive(command) && (check ? check.command === command : plan.coordinatorCommand === command) && !command.jobId)
-        await finalizeCommand(plan, binding, { status: signal.aborted ? 'cancelled' : 'interrupted', exitCode: null }, { output: messageOf(error) })
+      if (commandActive(command) && (check ? check.command === command : plan.coordinatorCommand === command) && !command.jobId) {
+        const partialEntry = Array.isArray(error?.partial?.results)
+          ? error.partial.results.find(item => item?.callId === command.callId) : null
+        const partialResult = partialEntry?.result ?? (partialEntry && typeof partialEntry === 'object' &&
+          ('isError' in partialEntry || 'content' in partialEntry || 'value' in partialEntry) ? partialEntry : null)
+        if (partialResult) {
+          return await settleInvocationResult(partialResult)
+        }
+        const confirmedNotDispatched = !signal.aborted && !plan.cancelled && task?.status !== 'cancelled' && (
+          !dispatched ||
+          error?.preDispatch === true || error?.notDispatched === true || error?.dispatched === false ||
+          error?.cause?.preDispatch === true || error?.cause?.notDispatched === true ||
+          error instanceof TypeError || error?.name === 'TypeError' ||
+          error?.cause instanceof TypeError || error?.cause?.name === 'TypeError' ||
+          (Array.isArray(error?.partial?.results) &&
+            !error.partial.results.some(item => item?.callId === command.callId) &&
+            (error.partial.preDispatch === true || error.partial.notDispatched === true || error.partial.dispatched === false))
+        )
+        if (confirmedNotDispatched) {
+          if (check) delete check.command
+          else plan.coordinatorCommand = null
+          remember(plan, check ? 'task.verification_error' : 'plan.coordinator_command_error',
+            (check ? '验收命令未派发：' : '主控独立命令未派发：') + messageOf(error), task, { callId: command.callId, tool: command.tool })
+          await save()
+        } else {
+          await finalizeCommand(plan, binding, {
+            status: signal.aborted || plan.cancelled || task?.status === 'cancelled' ? 'cancelled' : 'interrupted',
+            exitCode: null,
+          }, { output: messageOf(error) })
+        }
+      }
       throw error
     } finally {
       shellInvocations.delete(command.callId); done.resolve()
@@ -2885,19 +3193,28 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     check.result = null; task.review = null
     try {
       let evidence
-      if (isShell(check.tool)) {
-        const command = check.command = { status: 'running', callId: `delegation-check-${randomUUID()}`, tool: check.tool, attempt: task.attempts }
-        evidence = await invokeCommand(plan, { command, task, check }, parent, check.arguments, exec)
-        if (evidence.passed === null) return { ...evidence, criteria: criteriaOf(task), nextAction: '原命令在后台运行，请等待结果。' }
-      } else {
-        await save()
-        const { result, callId } = await executePermitted(parent, check.tool, check.arguments, exec)
-        const output = textOf(result.content) || JSON.stringify(result.value) || ''
-        evidence = await saveVerification(plan, task, check, callId, output, !result.isError)
-        exec.signal?.throwIfAborted()
-        if (plan.cancelled || task.status === 'cancelled') throw new Error('任务已取消，本次验证不登记为成功')
-        finishVerification(plan, task, check, evidence)
-        await save()
+      try {
+        if (isShell(check.tool)) {
+          const command = check.command = { status: 'running', callId: `delegation-check-${randomUUID()}`, tool: check.tool, attempt: task.attempts }
+          evidence = await invokeCommand(plan, { command, task, check }, parent, check.arguments, exec)
+          if (evidence.passed === null) return { ...evidence, criteria: criteriaOf(task), nextAction: '原命令在后台运行，请等待结果。' }
+        } else {
+          await save()
+          const { result, callId } = await executePermitted(parent, check.tool, check.arguments, exec)
+          const output = textOf(result.content) || JSON.stringify(result.value) || ''
+          evidence = await saveVerification(plan, task, check, callId, output, !result.isError)
+          exec.signal?.throwIfAborted()
+          if (plan.cancelled || task.status === 'cancelled') throw new Error('任务已取消，本次验证不登记为成功')
+          finishVerification(plan, task, check, evidence)
+          await save()
+        }
+      } catch (error) {
+        if (!exec.signal?.aborted && !plan.cancelled && task.status !== 'cancelled' && error?.name !== 'AbortError' && error && typeof error === 'object') {
+          error.coordinationCode ??= 'VERIFY_INFRA_FAILED'
+          error.coordinationTaskId ??= task.id
+          error.coordinationAttempt ??= task.attempts
+        }
+        throw error
       }
       return { ...evidence, criteria: criteriaOf(task), nextAction: '按 C1、C2 等 criterionId 逐条填写 finding，在 evidence 中直接引用 ref；不要拼接 callId 或更改编号。' +
         (task.acceptance ? '每项填写 status:pass/partial/fail/unverified，只有全部 pass 且绑定检查通过才可 accept。' : '') }
@@ -2937,26 +3254,51 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     }
     if (verifyingTasks.has(task) || task.checks.some(checkActive)) throw new Error('请等待正在执行的验证完成')
     if (args.verdict === 'rework') {
-      const inputs = selectInputs(plan, args.inputIds), criteria = additionalCriteria(task, args, inputs)
-      if (task.audit && ['queued', ...LIVE].includes(task.audit.status)) throw new Error('独立审查尚未结束，请等待结果，避免修改审查中的交付物')
+      const runningAudit = Boolean(task.audit && ['queued', ...LIVE].includes(task.audit.status))
+      if (runningAudit && args.cancelAudit !== true) {
+        throw new Error('独立审查尚未结束，请等待结果，避免修改审查中的交付物；如已掌握明确实测失败证据需直接返工，可传 cancelAudit:true 先停止当前审查。')
+      }
+      if (args.reviewPolicy !== undefined && !['coordinator', 'independent'].includes(args.reviewPolicy)) {
+        throw new Error('reviewPolicy 只能是 coordinator 或 independent')
+      }
+      const hasOpenReviewerBlockingIssue = (task.issues ?? []).some(issue =>
+        issue.source === 'reviewer' && issue.status === 'open' && ['important', 'critical'].includes(issue.severity))
+      if (args.reviewPolicy === 'coordinator' && hasOpenReviewerBlockingIssue) {
+        throw new Error('该任务存在独立审查者提出的未解决重要或严重问题，返工后必须保留独立审查复核，不能降级为 coordinator')
+      }
+      const nextReviewReason = args.reviewPolicy !== undefined
+        ? requireText(args.reviewReason, '返工调整 reviewPolicy 的理由', 1000)
+        : (args.reviewReason !== undefined ? (() => { throw new Error('指定 reviewReason 时必须同时指定 reviewPolicy') })() : undefined)
       const issues = validateIssues(args.issues ?? [], task)
       if (!issues.every(issue => issue.evidence.every(id => task.evidence.some(item => item.callId === id && item.attempt === task.attempts)))) throw new Error('主控提出的问题必须引用本次实际验证的 callId；验证失败的证据也可引用')
       const selected = args.issueIds === undefined ? (task.issues ?? []).filter(issue => issue.status === 'open' && issue.severity !== 'minor').map(issue => issue.id) : strings(args.issueIds, '原问题编号', true)
       if (new Set(selected).size !== selected.length || selected.some(id => !(task.issues ?? []).some(issue => issue.id === id && issue.status === 'open' && issue.severity !== 'minor'))) throw new Error('返工问题编号不存在、重复或已解决')
       if ((task.issues ?? []).some(issue => issue.status === 'open' && issue.severity !== 'minor' && !selected.includes(issue.id))) throw new Error('不能遗漏仍未解决的重要问题')
-      if (!inputs.length && !selected.length && !issues.some(issue => issue.severity !== 'minor')) {
+      const resolvedInputs = resolveInputs(plan, args.inputIds)
+      const criteria = additionalCriteria(task, args, resolvedInputs.map(item => item.input))
+      if (!resolvedInputs.length && !selected.length && !issues.some(issue => issue.severity !== 'minor')) {
         if (issues.length) {
           appendIssues(task, issues, 'coordinator'); remember(plan, 'task.suggestions', '仅记录可选建议，不开启返工', task)
           await save(); return { status: planStatus(plan), task: clone(task) }
         }
         if (task.protocolVersion) throw new Error('返工必须提供具体重要问题和实际证据，不能只要求继续优化')
       }
+      const hasSubstantiveIssue = selected.length > 0 || issues.some(issue => issue.severity !== 'minor')
+      const extraFeedback = args.feedback !== undefined && (typeof args.feedback !== 'string' || args.feedback.trim())
+        ? requireText(args.feedback, '返工说明') : ''
+      const requiredReworkFeedback = hasSubstantiveIssue ? null : requireText(args.feedback, '返工原因')
       if (task.attempts >= getConfig().maxAttempts) throw new Error('已达到执行次数上限，请报告失败原因，停止反复返工')
       if (activationBudget(plan, getConfig().maxActivations).remaining <= 0) {
         const message = pauseAtActivationLimit(plan); await save(); throw new Error(message)
       }
-      const extraFeedback = args.feedback !== undefined && (typeof args.feedback !== 'string' || args.feedback.trim())
-        ? requireText(args.feedback, '返工说明') : ''
+      if (runningAudit && args.cancelAudit === true) {
+        await stopAuditTarget(plan, task, parent, '主控基于已有实测问题提前转入返工')
+      }
+      if (args.reviewPolicy !== undefined) {
+        task.reviewPolicy = args.reviewPolicy
+        task.reviewReason = nextReviewReason
+      }
+      const inputs = attachInputs(plan, resolvedInputs)
       appendIssues(task, issues, 'coordinator')
       task.reworkIds = [...selected, ...task.issues.filter(issue => issue.attempt === task.attempts && issue.source === 'coordinator' && issue.status === 'open').map(issue => issue.id)].filter((id, i, all) => all.indexOf(id) === i)
       const reworkIssues = task.issues.filter(issue => task.reworkIds.includes(issue.id))
@@ -2964,7 +3306,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
         ...(reworkIssues.length ? [
           ...reworkIssues.map(issue => `${issue.id}：${issue.finding}；证据：${issue.evidence.join('、')}`),
           ...(extraFeedback ? ['主控补充指引：' + extraFeedback] : []),
-        ] : [requireText(args.feedback, '返工原因')]),
+        ] : [requiredReworkFeedback]),
         ...inputs.map(input => '用户补充：' + input.text),
       ].join('\n')
       const references = new Set(reworkIssues.flatMap(issue => issue.evidence))
@@ -2985,13 +3327,14 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       forwardInputs(plan, task, inputs, criteria, feedback)
       invalidateCompletion(plan)
       task.feedback = feedback; task.status = 'queued'; task.evidence = []; task.review = null
+      delete task.takeover
       task.audit = null
       delete task.verificationResume
       task.checks.forEach(check => { check.result = null })
       remember(plan, 'task.rework', '主 Agent 要求返工：' + feedback, task)
     } else if (args.verdict === 'accept') {
       if (unresolvedInputs(plan).length) throw new Error('还有未处理的用户补充消息；先同步新增要求或用 acknowledge 说明纯答复，再验收')
-      const auditPassed = task.audit?.status === 'completed' && task.audit.forAttempt === task.attempts && task.audit.specVerdict === 'pass' && task.audit.qualityVerdict === 'pass'
+      const auditPassed = task.audit?.status === 'completed' && !task.audit.staleByTakeover && task.audit.forAttempt === task.attempts && task.audit.specVerdict === 'pass' && task.audit.qualityVerdict === 'pass'
       if (task.protocolVersion && (requiresAudit(task) || task.audit) && !auditPassed) throw new Error('本次执行的独立审查尚未通过，不能验收；请核对审查状态和具体问题')
       const resolutions = args.resolutions ?? [], openIssues = (task.issues ?? []).filter(issue => issue.status === 'open' && issue.severity !== 'minor')
       if (!Array.isArray(resolutions) || new Set(resolutions.map(item => item.id)).size !== resolutions.length) throw new Error('resolutions 必须是问题确认数组，问题编号不能重复')
@@ -3137,9 +3480,15 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
   }
   async function control(args, exec) {
     const { plan, parent } = ownPlan(exec)
+    if (args.target !== undefined && !['worker', 'reviewer'].includes(args.target)) throw new Error('target 只能是 worker 或 reviewer')
+    if (args.target === 'reviewer' && !['steer', 'stop'].includes(args.action)) {
+      throw new Error('target:"reviewer" 仅支持 steer 或 stop；' +
+        (args.action === 'retry' ? '重试独立审查请使用 delegation_audit({taskId, message})' : '不能对独立审查者执行 ' + args.action))
+    }
     if (args.action === 'acknowledge') {
-      const inputs = selectInputs(plan, args.inputIds), message = requireText(args.message, '补充消息处理说明')
-      if (!inputs.length) throw new Error('acknowledge 必须指定 inputIds')
+      const resolvedInputs = resolveInputs(plan, args.inputIds), message = requireText(args.message, '补充消息处理说明')
+      if (!resolvedInputs.length) throw new Error('acknowledge 必须指定 inputIds')
+      const inputs = attachInputs(plan, resolvedInputs)
       for (const input of inputs) Object.assign(input, { status: 'resolved', handledAt: Date.now(), resolution: message })
       remember(plan, 'plan.input_resolved', message, undefined, { inputIds: inputs.map(input => input.id) })
       await save(); return { status: planStatus(plan), inputIds: inputs.map(input => input.id) }
@@ -3150,12 +3499,18 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       throw new Error('已验收的任务不能重试；后续需求请建立新计划')
     }
     if (args.action === 'steer') {
-      const target = task.audit?.status === 'running' ? task.audit : task
-      if (target.status !== 'running') throw new Error('只能向正在执行的子任务发送纠偏消息')
+      const wantReviewer = args.target === 'reviewer'
+      if (!wantReviewer && task.status !== 'running' && task.audit?.status === 'running') {
+        throw new Error('执行者已返回，当前运行中的是只读独立审查者（不能修改文件）。如确需向审查者补充核查指引，请显式传 target:"reviewer"；如需执行者改代码，请等审查结束或用 delegation_control({action:"stop",taskId,target:"reviewer",reason}) / delegation_review({taskId,verdict:"rework",cancelAudit:true,...}) 停止审查后再返工。')
+      }
+      const target = wantReviewer ? task.audit : task
+      if (!target || target.status !== 'running') throw new Error(wantReviewer ? '当前没有正在运行的独立审查者可纠偏' : '只能向正在执行的子任务发送纠偏消息')
       if (target.execution || task.pendingAcceptance || acceptanceChecks.has(task) || verifyingTasks.has(task) || task.checks.some(checkActive)) throw new Error('报告或验证正在确认；请等待结果，核对补充要求后再决定返工')
-      const inputs = selectInputs(plan, args.inputIds), criteria = additionalCriteria(task, args, inputs)
-      const message = [requireText(args.message, '纠偏内容'), ...inputs.map(input => '用户补充：' + input.text),
+      if (wantReviewer && (args.inputIds?.length || args.additionalCriteria?.length)) throw new Error('独立审查者为只读角色，不能接收变更交付物的新增要求；请待审查结束或停止审查后通过 delegation_review rework 交由执行者处理')
+      const resolvedInputs = resolveInputs(plan, args.inputIds), criteria = additionalCriteria(task, args, resolvedInputs.map(item => item.input))
+      const message = [requireText(args.message, '纠偏内容'), ...resolvedInputs.map(({ input }) => '用户补充：' + input.text),
         ...(criteria.length ? ['新增验收标准：', ...criteria] : [])].join('\n')
+      const inputs = attachInputs(plan, resolvedInputs)
       if (inputs.length) await save()
       let messageId
       try { messageId = await service('subagents').sendMessage(parent, target.childId, [{ type: 'text', text: message }], { signal: exec.signal }) }
@@ -3178,13 +3533,20 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
         }
         if (previous || wasQueued || isSteerPending(target)) scheduleSupervision(plan, target, live.get(targetKey(plan, target)))
       }
-      remember(plan, 'task.steered', '主 Agent 纠偏：' + message, task)
+      remember(plan, 'task.steered', '主 Agent 纠偏：' + message, target)
       await save()
-      return state?.activity?.kind === 'model' || isSteerPending(target) ? { messageId, queuedForNextStep: true,
-        note: 'steer 会在模型请求结束并进入下一步时消费。如果单步长时间未返回，可用 stop 止损。' } : { messageId }
+      const targetRole = modelRole(target)
+      return state?.activity?.kind === 'model' || isSteerPending(target) ? { messageId, targetRole, queuedForNextStep: true,
+        note: 'steer 会在模型请求结束并进入下一步时消费。如果单步长时间未返回，可用 stop 止损。' } : { messageId, targetRole }
     }
     if (args.action === 'stop') {
       const reason = task.protocolVersion >= 2 ? requireText(args.reason, '取消原因；完成后无需 stop，请提交报告并验收', 2000) : args.reason || '主控已停止任务'
+      if (args.target === 'reviewer') {
+        invalidateCompletion(plan)
+        await stopAuditTarget(plan, task, parent, reason)
+        await save()
+        return { task: clone(task), status: planStatus(plan) }
+      }
       invalidateCompletion(plan)
       requestTaskStop(plan, task, reason)
       const commands = activeCommands(plan).filter(binding => binding.task === task)
@@ -3194,6 +3556,30 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       remember(plan, 'task.stopped', '主 Agent 已取消子任务：' + reason, task, { stop: task.stop })
       if (!cancellingPlans.has(plan)) finishPlan(plan)
       if (releaseError) { await save(); throw releaseError }
+    } else if (args.action === 'takeover') {
+      if (getConfig().enabled !== false && getConfig().mode === 'strict') throw new Error('严格模式下禁止主控接管实施；请使用 retry 交由执行者完成或取消计划')
+      if (plan.cancelled) throw new Error('计划已取消，不能接管单任务；请新建计划或恢复原计划')
+      if (task.checks.some(checkActive) || verifyingTasks.has(task) || task.pendingAcceptance || acceptanceChecks.has(task)) throw new Error('请等待该任务正在执行的验证或验收结束后再接管')
+      if (task.recovered || task.audit?.recovered) throw new Error('请先 stop 清理旧子任务资源，再接管任务')
+      if (!['cancelled', 'failed', 'blocked'].includes(task.status)) throw new Error('只能接管已停止、失败或阻塞的单任务；运行中任务请先 stop 止损')
+      const reason = requireText(args.reason ?? args.message, '主控接管说明（简述接管原因与计划处理方式）', 2000)
+      invalidateCompletion(plan)
+      task.takeover = { by: 'coordinator', reason, at: Date.now() }
+      task.status = 'review'
+      task.evidence = []
+      task.review = null
+      delete task.verificationResume
+      task.checks.forEach(check => { check.result = null })
+      if (!task.execution || !['DONE', 'DONE_WITH_CONCERNS'].includes(task.execution.status)) {
+        const previousReportPath = task.execution?.reportPath
+        task.execution = { status: 'DONE', summary: '主控已接管实施：' + brief(reason, 200), takeover: true, commitState: 'committed',
+          ...(previousReportPath ? { previousReportPath } : {}) }
+      }
+      if (task.audit?.status === 'completed') task.audit.staleByTakeover = true
+      plan.updatedAt = Date.now()
+      remember(plan, 'task.taken_over', '主控已接管实施该子任务（待验证与验收）：' + reason, task, { takeover: clone(task.takeover) })
+      await save(); const failure = await pump(); if (failure) throw failure
+      return { task: clone(task), status: planStatus(plan) }
     } else if (args.action === 'retry') {
       if (task.checks.some(checkActive) || plan.cancelled && activeCommands(plan).length) throw new Error('请等待原命令停止后再重试')
       if (task.recovered || task.audit?.recovered) throw new Error('请先 stop 旧子任务，再 retry')
@@ -3206,9 +3592,9 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       await preflight(plan, parent, exec.signal, task)
       invalidateCompletion(plan)
       plan.wakeSuppressed = false; plan.cancelled = false
-      task.feedback = feedback; task.status = 'queued'; task.error = null; task.issue = null; plan.autoDispatch = true
+      task.feedback = feedback; task.status = 'queued'; task.error = null; task.issue = null; delete task.takeover; plan.autoDispatch = true
       remember(plan, 'task.retry', '主 Agent 决定重试：' + feedback, task, { ...(task.stop ? { stop: clone(task.stop) } : {}) })
-    } else throw new Error('action 只能是 steer、stop、retry 或 acknowledge')
+    } else throw new Error('action 只能是 steer、stop、retry、takeover 或 acknowledge')
     await save(); const failure = await pump(); if (failure) throw failure
     return { task: clone(task), status: planStatus(plan) }
   }
@@ -3220,7 +3606,8 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     const definition = { name, description, parameters: { ...object(properties), required },
       output: { schema: { type: 'object', additionalProperties: true }, render: (args, value) => [{ type: 'text', text: value.completion
         ? [completionText(value.completion), value.continuation, value.nextStep, ...(value.nextAction?.type !== 'finished' ? [JSON.stringify({ context: value.context && compactContext(value.context), nextAction: value.nextAction })] : [])].filter(Boolean).join('\n')
-        : JSON.stringify(args.detail === 'full' ? { ...value, ...(value.context ? { context: compactContext(value.context) } : {}) } : compactResult(value)) }] },
+        : JSON.stringify(args.detail === 'full' ? { ...value, ...(value.context ? { context: compactContext(value.context) } : {}) }
+          : compactResult(value, { preserveTask: name === 'delegation_status' && Boolean(args?.taskId) })) }] },
       async execute(args, exec) {
         try {
           await ready; await sessionCommits(expectedRoutes.get(exec.agent?.id)?.plan.sessionId ?? exec.agent?.id); if (!child) own(exec)
@@ -3230,7 +3617,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
           if (value.completion && action.type === 'finished') action.message = completionText(value.completion)
           return { ...value, context: messageContext(exec.agent.id), nextAction: action }
         }
-        catch (error) { recordCoordinationFailure(exec, messageOf(error), undefined, error?.inputRecovery); throw error }
+        catch (error) { recordCoordinationFailure(exec, messageOf(error), error?.coordinationCode, error?.inputRecovery, error?.coordinationAttempt, error?.coordinationTaskId); throw error }
         finally { refreshCoordinationTools(exec.agent) }
       } }
     toolDefinitions.set(name, definition)
@@ -3314,7 +3701,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     scheduleSupervision(plan, task, handle)
     remember(plan, 'task.checkpoint', summary, task, { checkpoint: clone(task.supervision.checkpoint) })
     if (args.requestReview) requestSupervision(plan, task, handle, { code: 'PROGRESS_REVIEW', advisory: true, reviewKey: args.phase,
-      reason: '执行者请求核对阶段成果（尚未验收）：' + brief(summary, 300) + '；下一步：' + brief(nextStep, 200), evidence })
+      reason: `${task.role === 'reviewer' ? '独立审查者' : '执行者'}请求核对阶段成果（尚未验收）：` + brief(summary, 300) + '；下一步：' + brief(nextStep, 200), evidence })
     await save()
     return { taskId: task.id, checkpoint: clone(task.supervision.checkpoint), deadlineAt: task.supervision.deadlineAt }
   }, true)
@@ -3332,26 +3719,65 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     if (task.protocolVersion >= 2 && typeof exec.concludeTurn !== 'function') throw new Error('DSH 未提供 concludeTurn，不能保证报告提交后自动结束')
     const previous = { report: task.report, execution: task.execution, specVerdict: task.specVerdict,
       qualityVerdict: task.qualityVerdict, issues: task.issues, resolutions: task.resolutions }
-    if (!['DONE', 'DONE_WITH_CONCERNS', 'NEEDS_CONTEXT', 'BLOCKED'].includes(args.status)) throw new Error('报告状态无效')
-    const summary = requireText(args.summary, '报告摘要', 1000), report = requireText(args.report, '完整报告', 24000)
-    const reason = ['NEEDS_CONTEXT', 'BLOCKED'].includes(args.status) ? requireText(args.reason, '阻塞或缺上下文的原因', 2000) : null
-    const concerns = strings(args.concerns ?? [], '疑点', true)
-    if (args.status === 'DONE_WITH_CONCERNS' && !concerns.length) throw new Error('完成但有疑点时必须说明 concerns')
-    if (task.role === 'reviewer' && ['DONE', 'DONE_WITH_CONCERNS'].includes(args.status)) {
-      if (!['pass', 'fail'].includes(args.specVerdict) || !['pass', 'fail'].includes(args.qualityVerdict) || !Array.isArray(args.issues) || args.issues.length > 20) throw new Error('独立审查必须同时提供需求与质量结论，以及 issues 数组')
-      const owner = expected.handle.owner, issues = validateIssues(args.issues, owner), ids = owner.reworkIds ?? []
-      const resolutions = args.resolutions ?? []
-      if (!Array.isArray(resolutions) || resolutions.length !== ids.length || new Set(resolutions.map(item => item.id)).size !== ids.length || resolutions.some(item => !ids.includes(item.id))) throw new Error('复查必须逐条回答全部原问题，不能新增或遗漏编号')
-      for (const item of resolutions) {
-        if (!['ADDRESSED', 'NOT_ADDRESSED'].includes(item.status)) throw new Error('原问题处理状态无效')
-        strings(item.evidence, '复查证据')
+    let summary, report, reason, concerns
+    try {
+      if (!['DONE', 'DONE_WITH_CONCERNS', 'NEEDS_CONTEXT', 'BLOCKED'].includes(args.status)) throw new Error('报告状态无效')
+      summary = requireText(args.summary, '报告摘要', 1000); report = requireText(args.report, '完整报告', 24000)
+      reason = ['NEEDS_CONTEXT', 'BLOCKED'].includes(args.status) ? requireText(args.reason, '阻塞或缺上下文的原因', 2000) : null
+      concerns = strings(args.concerns ?? [], '疑点', true)
+      if (args.status === 'DONE_WITH_CONCERNS' && !concerns.length) throw new Error('完成但有疑点时必须说明 concerns')
+      if (task.role === 'reviewer' && ['DONE', 'DONE_WITH_CONCERNS'].includes(args.status)) {
+        const owner = expected.handle.owner, ids = owner.reworkIds ?? []
+        const missing = [
+          ...(!['pass', 'fail'].includes(args.specVerdict) ? ['specVerdict("pass"|"fail")'] : []),
+          ...(!['pass', 'fail'].includes(args.qualityVerdict) ? ['qualityVerdict("pass"|"fail")'] : []),
+          ...(!Array.isArray(args.issues) || args.issues.length > 20 ? ['issues(数组,无问题传[])'] : []),
+        ]
+        if (missing.length) {
+          const sample = { status: args.status, summary: '短结论', report: '完整报告', specVerdict: 'pass', qualityVerdict: 'pass', issues: [],
+            ...(ids.length ? { resolutions: ids.map(id => ({ id, status: 'ADDRESSED', evidence: ['文件路径:行号'] })) } : {}) }
+          throw new Error(`独立审查必须同时提供需求与质量结论，以及 issues 数组。缺少或无效字段：${missing.join('、')}。正确示例：${JSON.stringify(sample)}`)
+        }
+        const issues = validateIssues(args.issues, owner)
+        const resolutions = args.resolutions ?? []
+        if (!Array.isArray(resolutions) || resolutions.length !== ids.length || new Set(resolutions.map(item => item.id)).size !== ids.length || resolutions.some(item => !ids.includes(item.id))) {
+          throw new Error(`复查必须逐条回答全部原问题，不能新增或遗漏编号。待回答编号：${JSON.stringify(ids)}`)
+        }
+        for (const item of resolutions) {
+          if (!['ADDRESSED', 'NOT_ADDRESSED'].includes(item.status)) throw new Error('原问题处理状态无效')
+          strings(item.evidence, '复查证据')
+        }
+        if (ids.length && issues.some(issue => issue.severity !== 'minor' && !issue.introducedByFix)) throw new Error('复查范围外的新发现不能阻止验收；重要新问题必须证明由本次修复引入')
+        const blocking = issues.some(issue => issue.severity !== 'minor') || resolutions.some(item => item.status === 'NOT_ADDRESSED')
+        if ((args.specVerdict === 'fail' || args.qualityVerdict === 'fail') && !blocking) throw new Error('审查未通过必须指出具体重要问题')
+        if (blocking && args.specVerdict === 'pass' && args.qualityVerdict === 'pass') throw new Error('存在重要问题时不能声明审查通过')
+        task.specVerdict = args.specVerdict; task.qualityVerdict = args.qualityVerdict; task.issues = issues; task.resolutions = clone(resolutions)
+      } else if (task.role !== 'reviewer' && (args.specVerdict || args.qualityVerdict || args.issues)) throw new Error('执行者不能提交独立审查结论')
+    } catch (error) {
+      Object.assign(task, previous)
+      const draftReport = typeof args.report === 'string' && args.report.trim() ? brief(args.report.trim(), 24000) : null
+      if (draftReport) task.report = draftReport
+      const currentDraftSummary = typeof args.summary === 'string' && args.summary.trim() ? brief(args.summary.trim(), 1000) : null
+      if (currentDraftSummary) expected.handle.lastDraftSummary = currentDraftSummary
+      const failures = (expected.handle.reportValidationFailures ?? 0) + 1
+      expected.handle.reportValidationFailures = failures
+      if (failures >= REPORT_VALIDATION_LIMIT) {
+        const draftSummary = currentDraftSummary ?? expected.handle.lastDraftSummary ?? null
+        const reasonText = `正式报告参数连续 ${failures} 次校验失败，已自动熔断并保留最近草稿供主控核对：${messageOf(error)}`
+        const issue = { code: 'REPORT_SCHEMA_FAILED', retryable: false, failures, message: reasonText,
+          ...(draftSummary ? { draftSummary } : {}) }
+        const failure = Object.assign(new Error(reasonText), { issue })
+        remember(plan, 'task.report_validation_exhausted', reasonText, task, { failures, ...(draftSummary ? { draftSummary } : {}) })
+        expected.handle.failure = failure
+        expected.handle.controller.abort(failure)
+        void settle(plan, task, expected.handle, undefined, failure).catch(err => { storageError = messageOf(err) })
+        if (typeof exec.concludeTurn === 'function') exec.concludeTurn()
+        throw failure
       }
-      if (ids.length && issues.some(issue => issue.severity !== 'minor' && !issue.introducedByFix)) throw new Error('复查范围外的新发现不能阻止验收；重要新问题必须证明由本次修复引入')
-      const blocking = issues.some(issue => issue.severity !== 'minor') || resolutions.some(item => item.status === 'NOT_ADDRESSED')
-      if ((args.specVerdict === 'fail' || args.qualityVerdict === 'fail') && !blocking) throw new Error('审查未通过必须指出具体重要问题')
-      if (blocking && args.specVerdict === 'pass' && args.qualityVerdict === 'pass') throw new Error('存在重要问题时不能声明审查通过')
-      task.specVerdict = args.specVerdict; task.qualityVerdict = args.qualityVerdict; task.issues = issues; task.resolutions = clone(resolutions)
-    } else if (task.role !== 'reviewer' && (args.specVerdict || args.qualityVerdict || args.issues)) throw new Error('执行者不能提交独立审查结论')
+      if (draftReport) await save().catch(() => {})
+      throw error
+    }
+    expected.handle.reportValidationFailures = 0
     expected.handle.reportConfirmed = Promise.withResolvers()
     task.report = report
     task.execution = { status: args.status, summary, reason, concerns, attempt: task.attempts, at: Date.now(), reportPath: records.reportPath(plan, task),
@@ -3381,8 +3807,9 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     }
     return { status: args.status, taskId: task.id, attempt: task.attempts, reportPath: task.execution.reportPath }
   }, true)
-  routeTool('delegation_execute', '主控在托管期间执行独立范围的 Shell 命令。必须提供原生 arguments.workdir 和非空 writes（相对 workdir），不得与本计划任何任务的写入范围重叠。使用当前 pwsh/bash 参数定义。转后台时返回 running，由程序收取退出结果。同一计划一次执行一条。writes 是协作范围声明，命令须遵守它；此入口不是文件系统沙箱，仍使用宿主既有权限。结果不作为子任务验收证据。', {
+  routeTool('delegation_execute', '主控在托管期间执行独立范围的 Shell 命令，或在关联已接管任务（传 taskId）后于该任务写入范围内施工。必须提供原生 arguments.workdir 和非空 writes（相对 workdir），不得与其他未验收托管任务的写入范围重叠。使用当前 pwsh/bash 参数定义。转后台时返回 running，由程序收取退出结果。同一计划一次执行一条。writes 是协作范围声明，命令须遵守它；此入口不是文件系统沙箱，仍使用宿主既有权限。结果不作为子任务验收证据。', {
     tool: { type: 'string', enum: ['pwsh', 'bash'] }, arguments: { type: 'object', additionalProperties: true }, writes: array(string),
+    taskId: { type: 'string', description: '可选；显式关联已被主控接管（takeover）且尚未验收的任务，校验写入范围落在该任务 writes 内。' },
   }, ['tool', 'arguments', 'writes'], async (args, exec) => {
     if (strictCoordinator(exec.agent)) throw new Error('严格模式下工具任务必须委派，不能使用 delegation_execute；主控验收使用 delegation_verify')
     const { plan, parent } = ownPlan(exec)
@@ -3392,6 +3819,16 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     if (plan.tasks.some(task => task.pendingAcceptance)) throw new Error('验收正在确认，不能同时开始主控命令')
     if (!['pwsh', 'bash'].includes(args.tool)) throw new Error('主控命令只接受 pwsh 或 bash')
     if (!args.arguments || typeof args.arguments !== 'object' || Array.isArray(args.arguments)) throw new Error('arguments 必须是原生工具参数对象')
+    let takeoverTask = null
+    if (args.taskId !== undefined) {
+      takeoverTask = taskOf(plan, requireText(args.taskId, '接管任务编号', 64))
+      if (!takeoverTask.takeover || takeoverTask.status === 'accepted') {
+        throw new Error('delegation_execute 指定 taskId 时只能关联已由主控接管且尚未验收的任务')
+      }
+      if (!takeoverTask.writes.length) {
+        throw new Error(`已接管任务 ${takeoverTask.id} 声明为只读（writes 为空），不能通过 delegation_execute 声明写入范围`)
+      }
+    }
     const declared = strings(args.writes, '主控写入范围', false)
     const workdir = requireText(args.arguments.workdir, 'arguments.workdir', 4000)
     const controller = new AbortController(), settled = Promise.withResolvers()
@@ -3402,7 +3839,20 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       const absoluteWrites = declared.map(value => absolutePath(value, cwd))
       if (absoluteWrites.some(value => globIndex(value) >= 0)) throw new Error('主控写入范围必须是明确路径，不接受通配符')
       const writes = absoluteWrites.map(canonicalWrite)
-      const protectedWrites = plan.tasks.flatMap(task => task.writes.map(value => writeScope(value, plan.cwd ?? cwd)))
+      if (takeoverTask) {
+        const allowedScopes = takeoverTask.writes.map(value => writeScope(value, plan.cwd ?? cwd))
+        const withinTakeover = writes.every(target => {
+          const actual = normalizedPath(target)
+          return allowedScopes.some(scope => within(scope.root, actual) && (scope.glob === null ||
+            path.matchesGlob(actual.slice(scope.root.length + 1), process.platform === 'win32' ? scope.glob.toLowerCase() : scope.glob)))
+        })
+        if (!withinTakeover) throw new Error(`主控声明的写入范围必须落在已接管任务 ${takeoverTask.id} 的 writes 范围内`)
+      }
+      const protectedTasks = takeoverTask
+        ? plan.tasks.filter(task => task !== takeoverTask && task.status !== 'accepted' &&
+          (task.status !== 'cancelled' || task.recovered || task.checks.some(checkActive)))
+        : plan.tasks
+      const protectedWrites = protectedTasks.flatMap(task => task.writes.map(value => writeScope(value, plan.cwd ?? cwd)))
       if (writes.some(value => protectedWrites.some(scope => overlapScopes({ root: normalizedPath(value) }, scope)))) {
         throw new Error('主控声明的写入范围与托管任务重叠，请同步原执行者或等待计划结束')
       }
@@ -3505,7 +3955,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     try { await write } finally { if (noteWrites.get(target) === write) noteWrites.delete(target) }
     return { path: target, sessionId: parent.id, requestId: source?.messageId ?? null, kind: args.kind }
   })
-  routeTool('delegation_plan', '主控提交可验证的任务拆分。有待关联消息时 decisionReason 必填；从 direct 改为 delegate 使用 relation:update，并在派发前简短说明变化理由。提供 start:true 可保存决定、计划并按配置派发。子工程用 directory 明确根目录。同类工作合批，有独立价值才拆分；审查按风险用 reviewPolicy/reviewReason 单独说明，不按执行复杂度增加流程。省略审查方式仍沿用 complex 独立审查的旧约定；省略 start 或 false 仅保存。', {
+  routeTool('delegation_plan', '主控提交可验证的任务拆分。有待关联消息时 decisionReason 必填；从 direct 改为 delegate 使用 relation:update，并在派发前简短说明变化理由。提供 start:true 可保存决定、计划并按配置派发。子工程用 directory 明确根目录。同类工作合批，有独立价值才拆分；新任务必须显式填 reviewPolicy 和 reviewReason，不按执行复杂度增加流程。省略 start 或 false 仅保存。', {
     goal: string, relation: { type: 'string', enum: ['new', 'continue', 'update', 'question'], description: 'new 确认新需求；continue 沿用原执行方式和计划；范围、方案或 direct/delegate 方式变化用 update 并说明理由；question 只关联提问。' },
     requirements: { ...array({ ...object({ id: string, text: string, evidence: { type: 'string', enum: ['static', 'execution'] } }), required: ['id', 'text', 'evidence'] }),
       description: '多功能或完整交付时登记全部原始必需要求，固定id/text，不自行删减。static只需静态核对；构建、测试、模型调用和业务运行用execution，实际检查须执行有断言的命令。tasks.requirementIds逐项关联。省略只验收当前计划，不证明完整需求完成。' },
@@ -3519,15 +3969,15 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       writes: { ...array(string), description: '允许修改的路径；与 outputs 使用同一 directory。跨目录文件用绝对路径，只读任务传 []。' },
       dependsOn: array(string), complexity: { type: 'string', enum: ['routine', 'complex'], description: '只说明执行难度，不决定是否委派或执行模型。routine：方案明确，可沿既有材料执行；complex：仍有跨资料推理或设计取舍的未决难点。' },
       complexityReason: { type: 'string', description: '说明实际未决难点或普通执行依据；篇幅长、要发布或重要不足以单独判为复杂；主控已解决的判断不重复算执行难度。' },
-      reviewPolicy: { type: 'string', enum: ['coordinator', 'independent'], description: '新任务显式填写，并提供 reviewReason。coordinator：主控实际验证并验收；independent：额外独立审查。按错误后果选择，权限、数据破坏、并发等高风险用 independent；复杂度或发布要求本身不代表高风险。' },
-      reviewReason: { type: 'string', description: '指定 reviewPolicy 时必填，说明风险和所选审查方式的必要性；最多 1000 字。' },
+      reviewPolicy: { type: 'string', enum: ['coordinator', 'independent'], description: '新任务必填，显式填写审查方式并配 reviewReason。按定稿契约/样板批量编码与常规实现应填 coordinator（主控验证验收）；仅权限、数据破坏、并发等高风险工作选 independent（额外独立审查）。' },
+      reviewReason: { type: 'string', description: '必填，说明风险和所选 reviewPolicy 审查方式的必要性；最多 1000 字。' },
       criteria: { ...array(string), description: '只包含用户要求和必要的正确性验证；主控的实施或写作建议不自动成为硬性验收标准。' },
       requirementIds: { ...array(string), description: '登记requirements时按criteria顺序逐条引用固定需求id，长度相同；原要求原文与criteria完全一致时可省略由程序匹配。' },
       acceptance: { ...array({ ...object({ criterionId: string, evidence: { type: 'string', enum: ['static', 'execution'] }, checks: array({ type: 'integer' }) }), required: ['criterionId', 'evidence', 'checks'] }),
         description: '需要精确绑定时逐条指定C1/C2、最低证据类型及checks下标（从0开始）。登记requirements时省略将自动按原要求绑定本任务检查；execution至少需要实际shell成功结果。' },
       checks: { ...array({ ...object({ tool: { type: 'string', enum: CHECK_TOOLS }, arguments: { type: 'object', additionalProperties: true } }), required: ['tool', 'arguments'] }),
         description: 'arguments 必须使用对应原生工具定义的字段名、类型和全部必填项。合并可一起执行的固定检查；相关产物与要求未变化且已成功时复用结果，不重复校准同一指标。' } }),
-      required: ['id', 'title', 'instructions', 'scope', 'outputs', 'writes', 'complexity', 'criteria', 'checks'] }),
+      required: ['id', 'title', 'instructions', 'scope', 'outputs', 'writes', 'complexity', 'reviewPolicy', 'reviewReason', 'criteria', 'checks'] }),
   }, ['goal', 'tasks'], async (args, exec) => {
     const parent = own(exec), previous = plans.get(parent.id)
     if (args.start !== undefined && typeof args.start !== 'boolean') throw new Error('start 必须为 true 或 false')
@@ -3538,8 +3988,17 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
         if (!previous.cwd || normalizedPath(directory) !== normalizedPath(previous.cwd)) throw new Error('继续已有计划不能更换工程目录；请沿用原目录和任务卡')
       }
       if (args.decisionReason !== undefined) await recordDecision({ mode: isCurrentPlan(previous) && previous.decision?.mode === 'delegate' ? decisionFor(parent.id)?.mode ?? 'delegate' : 'delegate', reason: args.decisionReason, relation: 'continue', messageId: args.messageId }, exec)
-      if (args.start && !previous.autoDispatch && planDelegationCurrent(previous)) return runPlan({}, exec)
-      return { plan: snapshotPlan(previous) }
+      const incomingIds = Array.isArray(args.tasks) ? args.tasks.map(item => item?.id).filter(Boolean) : []
+      const existingIds = new Set(previous.tasks.map(item => item.id))
+      const ignoredNewTasks = incomingIds.some(id => !existingIds.has(id))
+      const continueNote = ignoredNewTasks
+        ? '当前会话已有未完成计划，relation:"continue" 直接沿用原任务卡，未创建或覆盖传入的新 tasks。若要带新约束重跑已停止任务请用 delegation_control({action:"retry",taskId,message})；若已由主控亲自完成请用 delegation_control({action:"takeover",taskId,reason})。'
+        : undefined
+      if (args.start && !previous.autoDispatch && planDelegationCurrent(previous)) {
+        const started = await runPlan({}, exec)
+        return continueNote ? { ...started, note: continueNote } : started
+      }
+      return { plan: snapshotPlan(previous), ...(continueNote ? { note: continueNote } : {}) }
     }
     if (previous?.cancellation?.cleanup && previous.cancellation.cleanup.status !== 'completed') throw new Error('原计划资源清理未完成；处理原因后再次 delegation_cancel 清理，不能覆盖原计划')
     if (previous && !['accepted', 'cancelled'].includes(planStatus(previous))) throw new Error('当前计划尚未验收；请监督、返工或取消后再建新计划')
@@ -3701,10 +4160,23 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     targetsOf(copy).forEach((task, index) => addStreamStatus(targets[index], task))
     return { plan: copy, storageError }
   })
-  routeTool('delegation_wait', '无其他可验证任务时等待子代理或后台命令的结果，不调用模型轮询。第一项结果或用户新消息到达即返回；不消耗纠偏次数。用户取消优先。', {}, [], async (_args, exec) => {
+  routeTool('delegation_wait', '无其他可验证任务时等待子代理或后台命令的结果，不调用模型轮询。第一项结果或用户新消息到达即返回；不消耗纠偏次数。已有待验证任务但需继续等其余运行中任务时传 waitFor:"running"。用户取消优先。', {
+    waitFor: { type: 'string', enum: ['any', 'running'], description: '默认 any：遇到待验证/待处理项即返回；传 running 时忽略当前已有的待验证项，持续阻塞直到下一个运行中子代理、后台命令、可立即派发的队列任务或新用户消息到达；若无真实事件源可等则立即返回。' },
+  }, [], async (args, exec) => {
     const { plan, parent } = ownPlan(exec)
+    if (args.waitFor !== undefined && !['any', 'running'].includes(args.waitFor)) throw new Error('waitFor 只能是 any 或 running')
     await reconcileCommands(plan, parent.session)
-    const notifications = await waitForResults(plan, parent, exec.signal)
+    const beforeAction = nextAction(plan)
+    const stateKey = `${coordinationStage(plan)}|${beforeAction.type}|${plan.coordinationIssue?.callId ?? ''}`
+    const verifyInfraBlocked = isVerifyInfraBlocked(plan, beforeAction)
+    const liveWork = hasRunningEventSource(plan)
+    const effectiveWaitFor = args.waitFor === 'running'
+      ? 'running'
+      : liveWork && beforeAction.type !== 'wait' && (verifyInfraBlocked || lastInstantWaits.get(parent.id) === stateKey)
+        ? 'running'
+        : 'any'
+    let waited = false
+    const notifications = await waitForResults(plan, parent, exec.signal, { waitFor: effectiveWaitFor, concise: true, onWait: () => { waited = true } })
     if (exec.signal?.aborted || plan.wakeSuppressed || plan.cancelled) {
       await confirmWaitResults(notifications, false)
       exec.signal?.throwIfAborted()
@@ -3716,18 +4188,25 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       rollback: () => confirmWaitResults(notifications, false),
     })
     deliverSupervision(plan, parent)
-    return { plan: snapshotPlan(plan), notifications: notifications.map(item => item.text) }
+    if (waited || notifications.length) lastInstantWaits.delete(parent.id)
+    else lastInstantWaits.set(parent.id, stateKey)
+    const instantNote = !waited && !notifications.length
+      ? (hasRunningEventSource(plan)
+        ? `本次未阻塞等待（当前优先动作：${beforeAction.type}）。请先处理 nextAction，或调用 delegation_wait({waitFor:"running"}) 阻塞等待其余运行中任务，不要空参重复轮询。`
+        : waitBlockedReason(plan, beforeAction))
+      : undefined
+    return { plan: snapshotPlan(plan), notifications: notifications.map(item => item.text), ...(instantNote ? { waited: false, note: instantNote } : {}) }
   })
   routeTool('delegation_verify', '主控按顺序验证已返回任务，返回证据 ref 和标准 C1、C2。转后台时返回 running，请用 delegation_wait 等待原结果。再次批量验证会从待执行步骤接续；指定 checkIndex（从 0 开始）重验单项。验证后仍须逐条验收。', { taskId: string, checkIndex: { type: 'integer', description: '省略时执行或接续批量检查；指定时仅执行该步骤，从 0 开始。' } }, ['taskId'], verify)
   routeTool('delegation_audit', '对已返回任务安排一个独立只读审查。reviewPolicy 为 independent 时自动安排，coordinator 由主控验证验收；未填写时兼容 complex 自动审查。重复请求不重复开启；失败重试须说明已处理的原因，受启动预算与次数限制。', {
     taskId: string, message: string,
   }, ['taskId'], async (args, exec) => {
     const { plan, parent } = ownPlan(exec), task = taskOf(plan, args.taskId)
-    if (plan.cancelled || task.status !== 'review' || !task.execution || !['DONE', 'DONE_WITH_CONCERNS'].includes(task.execution.status)) throw new Error('只有已提交完整报告的待验收任务才能独立审查')
+    if (plan.cancelled || task.status !== 'review' || (!task.takeover && (!task.execution || !['DONE', 'DONE_WITH_CONCERNS'].includes(task.execution.status)))) throw new Error('只有已提交完整报告的待验收任务才能独立审查')
     const originalAudit = task.audit, originalStatus = task.audit?.status, originalAttempt = task.attempts
     if (task.audit?.forAttempt === task.attempts) {
       if (task.audit.recovered) throw new Error('重载中断的旧审查须先 stop 清理，不能直接重开')
-      if (['completed', ...LIVE].includes(task.audit.status)) return { audit: clone(task.audit) }
+      if (['completed', ...LIVE].includes(task.audit.status) && !task.audit.staleByTakeover) return { audit: clone(task.audit) }
       if (task.audit.status !== 'queued') {
         requireText(args.message, '审查重试依据：说明已处理的原因', 2000)
         if (task.audit.attempts >= getConfig().maxAttempts) throw new Error('独立审查已达到次数上限，停止反复重开')
@@ -3743,15 +4222,18 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     await resolveManagedRoute(parent, selected, 'reviewer', exec.signal)
     if (closed || plan.cancelled || task.status !== 'review' || task.attempts !== originalAttempt) throw new Error('模型检查期间任务状态已改变，审查未启动')
     if (task.audit !== originalAudit || task.audit?.status !== originalStatus) return { audit: clone(task.audit) }
-    if (!task.audit || task.audit.forAttempt !== task.attempts) queueAudit(task)
+    if (!task.audit || task.audit.forAttempt !== task.attempts || task.audit.staleByTakeover) queueAudit(task)
     task.audit.status = 'queued'; task.audit.error = null; task.audit.issue = null
     plan.autoDispatch = true
     remember(plan, 'task.audit_requested', '主控请求独立审查' + (args.message ? '：' + args.message : ''), task)
     await save(); const failure = await pump(); if (failure) throw failure
     return { audit: clone(task.audit) }
   })
-  routeTool('delegation_review', '主控逐条评审。findings 填验证给出的 criterionId、finding 和 evidence ref。accept 需要验证与独立审查通过；最后验收生成回执并默认把控制权交还主控（handoff:"continue"），由主控继续后续步骤或用自然亲和的中文向用户总结结论与下一步。仅在需要程序直出大段文件正文（delivery.inlineFiles）或显式指定 delivery.handoff:"deliver" 时才自动结束回合。rework 须给具体问题及证据。', {
+  routeTool('delegation_review', '主控逐条评审。findings 填验证给出的 criterionId、finding 和 evidence ref。accept 需要验证与独立审查通过；最后验收生成回执并默认把控制权交还主控（handoff:"continue"），由主控继续后续步骤或用自然亲和的中文向用户总结结论与下一步。仅在需要程序直出大段文件正文（delivery.inlineFiles）或显式指定 delivery.handoff:"deliver" 时才自动结束回合。rework 须给具体问题及证据；若已掌握明确实测问题可传 cancelAudit:true 提前停止运行中的审查，确定性小修返工可传 reviewPolicy:"coordinator" 与 reviewReason 避免重复冷启动独审。', {
     taskId: string, verdict: { type: 'string', enum: ['accept', 'rework'] }, feedback: string, concernsResolution: string, issueIds: array(string),
+    cancelAudit: { type: 'boolean', description: '仅 verdict:rework 时可用。true 表示先有序停止排队或运行中的独立审查再立即返工。' },
+    reviewPolicy: { type: 'string', enum: ['coordinator', 'independent'], description: '仅 verdict:rework 时可选调整返工后的审查方式；确定性编译/构建/单点小修可改 coordinator 避免重复独审，须配 reviewReason。' },
+    reviewReason: { type: 'string', description: '返工调整 reviewPolicy 时必填，说明原因。' },
     inputIds: array(string), additionalCriteria: array(string),
     delivery: object({
       handoff: { type: 'string', enum: ['continue', 'deliver'], description: '验收完成后的交接方式：默认 continue（不结束回合，由主控继续下游工作或做自然语言总结）；传 inlineFiles 或显式传 deliver 时由程序直接交付并结束回合。' },
@@ -3764,8 +4246,11 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       status: { type: 'string', enum: ['pass', 'partial', 'fail', 'unverified'], description: '有acceptance或原需求清单时必填；仅全部pass允许accept。部分实现、未验证须如实记录并继续处理。' },
       finding: { type: 'string', description: '主控根据实际验证给出的逐条结论；程序不会代填通过。' }, evidence: array({ type: 'string', description: '直接复制本任务本次 delegation_verify 返回的 ref，不添加前缀、文件说明或引号。' }) }), required: ['finding', 'evidence'] }),
   }, ['taskId', 'verdict'], review)
-  routeTool('delegation_control', 'steer 同步给原代理；用户补充须关联 inputIds 并提供 additionalCriteria。新增执行要求示例：{action:"steer",taskId,inputIds,additionalCriteria,message}；仅告知、无影响或已由主控处理示例：{action:"acknowledge",inputIds,message}，不发信、不改变原验收标准，也无需 taskId。stop 仅取消；retry 须处理真实原因。', {
-    taskId: string, action: { type: 'string', enum: ['steer', 'stop', 'retry', 'acknowledge'], description: 'steer 发送实际执行要求；仅告知、无影响或已由主控处理时用 acknowledge 记录处理说明，不要求原执行者重复处理。' }, message: string, reason: string,
+  routeTool('delegation_control', 'steer 默认同步给运行中的执行者（不静默投递给只读审查者；给审查者发核查指引须显式传 target:"reviewer"）。用户补充须关联 inputIds 并提供 additionalCriteria。stop 可停止任务或单独停止审查（target:"reviewer"）；target:"reviewer" 仅支持 steer 或 stop。retry 带新依据重试已停止/失败任务；takeover 在非严格模式下将已停止/阻塞单任务转由主控接管实施并进入待验证态（review），仍需 delegation_verify 与 delegation_review 验收；acknowledge 记录无需改任务的纯答复。', {
+    taskId: string,
+    target: { type: 'string', enum: ['worker', 'reviewer'], description: '默认 worker。仅允许在使用 action:"steer" 或 action:"stop" 时传 reviewer；禁止用于 retry、takeover 或 acknowledge。' },
+    action: { type: 'string', enum: ['steer', 'stop', 'retry', 'takeover', 'acknowledge'], description: 'steer 发送实际执行要求；stop 停止任务或独立审查；retry 重试已停止/失败任务；takeover 在非严格模式下接管已停止/阻塞单任务转入待验证（review）；acknowledge 记录无需改任务的纯答复。' },
+    message: string, reason: string,
     inputIds: array(string), additionalCriteria: { ...array(string), description: 'steer 携带 inputIds 时必填非空数组，写出真实新增验收标准；没有新增要求时改用 acknowledge，不能为通过校验编造标准。' },
   }, ['action'], control)
   routeTool('delegation_cancel', '用户要求取消整计划时提供 reason，由本工具为当前计划显示原生确认弹窗。用户选择取消后，程序直接执行；继续、关闭或未答复均不取消。已确认计划可空参数重试清理。单任务失败只处理该任务；中断后用 delegation_run 继续原计划。', { reason: string, messageId: string }, [], async (args, exec) => {
@@ -3923,7 +4408,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
         '\n先用 delegation_decide(relation,messageId) 确认 new/continue/update/question；多条消息分别确认，不按措辞归属，也不自动取消旧任务。' : ''
       const pending = inputs.length ? '待处理用户补充：\n' + inputs.map(input => `${input.id}（${input.status}）：${brief(input.text, 400)}`).join('\n') +
         '\n先说明理解与影响；执行变更用 delegation_control steer(inputIds,additionalCriteria,message) 同步原代理；结果已返回则核对后 delegation_review rework。纯答复用 acknowledge(inputIds,message) 记录，不改变交付标准。未处理前不能验收。' : ''
-      const coordination = plan.coordinationIssue && !plan.coordinationIssue.resolvedAt
+      const coordination = plan.coordinationIssue && !plan.coordinationIssue.resolvedAt && plan.coordinationIssue.role === 'coordinator'
         ? `协作操作未成功：${plan.coordinationIssue.tool}；${plan.coordinationIssue.message}\n下一步：${plan.coordinationIssue.nextAction}` : ''
       const interruption = plan.interruption && !plan.interruption.resumedAt
         ? '执行已中断，原任务和证据保留；用户明确继续后用 delegation_run 恢复，不必新建计划。已返回报告继续验证验收，服务错误仍需单独处理后重试。' : ''

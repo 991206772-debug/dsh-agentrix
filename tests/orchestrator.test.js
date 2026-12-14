@@ -15,11 +15,16 @@ async function waitFor(predicate) {
   for (let i = 0; i < 150; i++) { if (predicate()) return; await tick() }
   assert.ok(predicate(), 'the expected public task state did not arrive')
 }
-const card = (id, overrides = {}) => ({
-  id, title: id, instructions: '检查指定文件，给出具体结果', scope: '只检查当前任务',
-  outputs: ['result.txt'], writes: [], dependsOn: [], complexity: 'routine',
-  criteria: ['交付物存在且内容符合要求'], checks: [{ tool: 'read', arguments: { path: 'result.txt' } }], ...overrides,
-})
+const card = (id, overrides = {}) => {
+  const complexity = overrides.complexity ?? 'routine'
+  return {
+    id, title: id, instructions: '检查指定文件，给出具体结果', scope: '只检查当前任务',
+    outputs: ['result.txt'], writes: [], dependsOn: [], complexity,
+    reviewPolicy: complexity === 'complex' ? 'independent' : 'coordinator',
+    reviewReason: complexity === 'complex' ? '复杂任务需要独立审查' : '常规任务由主控直接验证验收',
+    criteria: ['交付物存在且内容符合要求'], checks: [{ tool: 'read', arguments: { path: 'result.txt' } }], ...overrides,
+  }
+}
 
 test('a plan cannot omit an original requirement from its task coverage', async () => {
   const f = await fixture()
@@ -544,8 +549,13 @@ test('explicit independent review remains mandatory for routine execution and pr
 })
 
 test('review policy choices require a valid explicit reason before any dispatch', async () => {
-  for (const fields of [{ reviewPolicy: 'skip', reviewReason: '不能跳过验收' }, { reviewPolicy: 'coordinator' },
-    { reviewPolicy: 'independent', reviewReason: ' ' }, { reviewReason: '缺少对应方式' }]) {
+  for (const fields of [
+    { reviewPolicy: 'skip', reviewReason: '不能跳过验收' },
+    { reviewPolicy: 'coordinator', reviewReason: undefined },
+    { reviewPolicy: 'independent', reviewReason: ' ' },
+    { reviewPolicy: undefined, reviewReason: '缺少对应方式' },
+    { reviewPolicy: undefined, reviewReason: undefined },
+  ]) {
     const f = await fixture()
     await assert.rejects(f.plan([card('a', fields)]), /reviewPolicy|审查/)
     assert.equal(f.pending.length, 0)
@@ -3415,6 +3425,7 @@ async function fixture(options = {}) {
       register(definition) { definitions.set(definition.name, definition); return () => { if (definitions.get(definition.name) === definition) definitions.delete(definition.name) } },
       restrict() { return () => {} },
     } }
+    options.onScope?.(agent)
   }
   attachScope(parent)
   const config = { enabled: true, ...DEFAULT_OPTIONS, models: { worker: { provider: 'local', model: 'cheap' }, reviewer: { provider: 'local', model: 'deep' } }, ...options }
@@ -5575,4 +5586,609 @@ test('continue after accepted plan allows smooth transition from delegate to dir
   const ctx = f.engine.requestContext(f.parent.id)
   assert.equal(ctx.decision.mode, 'direct')
   assert.equal(ctx.messageResolution.relation, 'continue')
+})
+
+test('modern DSH ToolRegistry without selectExecutor/view/schemas uses batch execute, restricts reviewers without run_code, and preserves error cause', async () => {
+  const denied = new Map()
+  const attachRestrict = agent => {
+    agent.ctx.tools.restrict = ({ deny }) => {
+      assert.ok(!deny.includes('run_code'), 'restrict must never include reserved run_code')
+      denied.set(agent.id, new Set(deny))
+      return () => { denied.delete(agent.id) }
+    }
+  }
+  const f = await fixture({ scopedTools: true, mode: 'strict', onScope: attachRestrict })
+  const allTools = [
+    { name: 'read', parameters: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] } },
+    { name: 'grep', parameters: { type: 'object', properties: { pattern: { type: 'string' } }, required: ['pattern'] } },
+    { name: 'glob', parameters: { type: 'object', properties: { pattern: { type: 'string' } }, required: ['pattern'] } },
+    { name: 'pwsh', parameters: { type: 'object', properties: { command: { type: 'string' }, workdir: { type: 'string' } }, required: ['command'] } },
+    { name: 'apply_patch', parameters: { type: 'object', properties: { input: { type: 'string' } } } },
+    { name: 'send_message', parameters: { type: 'object', properties: {} } },
+    { name: 'run_code', parameters: { type: 'object', properties: {} } },
+    { name: 'delegation_checkpoint', parameters: { type: 'object', properties: {} } },
+    { name: 'delegation_report', parameters: { type: 'object', properties: {} } },
+    { name: 'delegation_inspect', parameters: { type: 'object', properties: {} } },
+  ]
+  attachRestrict(f.parent)
+  delete f.ctx.tools.view
+  delete f.ctx.tools.schemas
+  delete f.ctx.tools.selectExecutor
+  f.ctx.tools.selectRoot = () => ({})
+  f.ctx.tools.names = () => ({ restrictable: new Set(allTools.map(item => item.name)), known: new Set(allTools.map(item => item.name)) })
+  f.ctx.tools.getAll = scope => allTools.filter(item => !denied.get(scope?.id)?.has(item.name))
+  f.ctx.tools.get = (name, scope) => f.ctx.tools.getAll(scope).find(item => item.name === name)
+  f.ctx.tools.registered = (name, scope) => f.ctx.tools.get(name, scope)
+  const batchInputs = []
+  f.ctx.tools.execute = async input => {
+    assert.ok(Array.isArray(input.calls), 'modern DSH execute must receive ToolBatchInput.calls')
+    assert.equal(input.calls[0].type, 'tool-call')
+    assert.ok(input.signal && typeof input.signal.aborted === 'boolean')
+    batchInputs.push(input)
+    const call = input.calls[0]
+    assert.ok(!denied.get(input.agent.id)?.has(call.name), 'strict verification must temporarily unmask only the checked tool')
+    return { results: [{ callId: call.id, result: { isError: false, value: { exitCode: 0 }, content: [{ type: 'text', text: 'batch ok' }] } }] }
+  }
+  f.engine.refreshCoordinationTools(f.parent)
+  assert.ok(denied.get(f.parent.id)?.has('pwsh'), 'strict mode hides pwsh from coordinator')
+
+  await f.plan([card('a', { complexity: 'complex', checks: [{ tool: 'pwsh', arguments: { command: 'echo ok', workdir: f.directory } }] })])
+  await f.execute('delegation_run')
+  await f.complete(0, { stopReason: 'completed', output: [] })
+  const reviewer = f.children[1]
+  assert.ok(denied.get(reviewer.id)?.has('pwsh'), 'reviewer must have pwsh hidden via ctx.tools.names')
+  assert.ok(denied.get(reviewer.id)?.has('apply_patch'), 'reviewer must have apply_patch hidden')
+  assert.ok(!denied.get(reviewer.id)?.has('read'), 'reviewer retains read')
+  assert.ok(!denied.get(reviewer.id)?.has('delegation_report'), 'reviewer retains delegation_report')
+
+  const proof = await f.execute('delegation_verify', { taskId: 'a', checkIndex: 0 })
+  assert.equal(proof.passed, true)
+  assert.equal(batchInputs.length, 1)
+  assert.ok(denied.get(f.parent.id)?.has('pwsh'), 'strict mask is restored after verification')
+
+  f.ctx.tools.execute = async () => { throw new Error('Tool batch execution failed', { cause: new TypeError('missing calls array') }) }
+  await assert.rejects(f.execute('delegation_verify', { taskId: 'a', checkIndex: 0 }), /Tool batch execution failed：missing calls array/)
+})
+
+test('invokeCommand classifies partial results, confirmed pre-dispatch failures, and uncertain errors safely', async () => {
+  const f = await fixture()
+  await f.plan([card('a', { checks: [{ tool: 'pwsh', arguments: { command: 'echo 1' } }] })])
+  await f.execute('delegation_run')
+  await f.complete(0, { stopReason: 'completed', output: [] })
+  const original = f.ctx.tools.execute
+
+  // 1) Confirmed pre-dispatch failure (e.g. TypeError / preDispatch) cleans up check.command and allows retry without interrupted
+  f.ctx.tools.execute = async () => { throw new TypeError('invalid command arguments') }
+  await assert.rejects(f.execute('delegation_verify', { taskId: 'a' }), /invalid command arguments/)
+  assert.equal(f.snapshot().tasks[0].checks[0].result, null, 'confirmed pre-dispatch TypeError must not write interrupted')
+  assert.equal(f.snapshot().tasks[0].checks[0].command, undefined)
+
+  // 2) Partial results containing this callId settle the real verification outcome instead of discarding it
+  f.ctx.tools.execute = async spec => {
+    const callId = spec.calls?.[0]?.id ?? spec.callId
+    throw Object.assign(new Error('batch failed on sibling call'), {
+      partial: { results: [{ callId, result: { isError: false, value: { exitCode: 0 }, content: [{ type: 'text', text: 'partial ok' }] } }] },
+    })
+  }
+  const settledPartial = await f.execute('delegation_verify', { taskId: 'a' })
+  assert.equal(settledPartial.passed, true)
+  assert.equal(f.snapshot().tasks[0].checks[0].result.passed, true)
+
+  // 3) Re-verify with uncertain generic Error keeps interrupted state so side-effecting commands cannot silently rerun
+  f.ctx.tools.execute = async () => { throw new Error('Host stream disconnected mid-execution') }
+  await assert.rejects(f.execute('delegation_verify', { taskId: 'a', checkIndex: 0 }), /Host stream disconnected/)
+  assert.equal(f.snapshot().tasks[0].checks[0].result.status, 'interrupted')
+  assert.equal(f.snapshot().tasks[0].checks[0].command, undefined)
+
+  // Explicit checkIndex retry succeeds once host recovers
+  f.ctx.tools.execute = original
+  const verified = await f.execute('delegation_verify', { taskId: 'a', checkIndex: 0 })
+  assert.equal(verified.passed, true)
+})
+
+test('delegation_wait avoids infinite instant-return loops when other tasks are still running', async () => {
+  const f = await fixture()
+  await f.plan([card('a'), card('b')]); await f.execute('delegation_run')
+  await f.complete(0, { stopReason: 'completed', output: [] })
+  await waitFor(() => f.snapshot().tasks[0].resultNotification?.status === 'delivered')
+
+  // First call returns immediately because task a needs verify, with an explicit note
+  const first = await f.execute('delegation_wait')
+  assert.equal(first.waited, false)
+  assert.match(first.note, /waitFor:"running"/)
+  assert.equal(first.nextAction.type, 'verify')
+
+  // Second call in unchanged state auto-upgrades to blocking on running task b instead of spinning 0ms
+  let settled = false
+  const second = f.execute('delegation_wait').then(res => { settled = true; return res })
+  await tick()
+  assert.equal(settled, false, 'repeated delegation_wait must block on running children instead of busy-spinning')
+  await f.complete(1, { stopReason: 'completed', output: [] })
+  const res = await second
+  assert.equal(res.notifications.length, 1)
+  assert.equal(res.waited, undefined)
+})
+
+test('plan recovery enforces a cross-stage total cap and stops auto-recovery on verify infrastructure errors', async () => {
+  const f = await fixture()
+  await f.plan([card('a', { checks: [{ tool: 'pwsh', arguments: { command: 'echo 1' } }] })])
+  await f.execute('delegation_run')
+  await f.complete(0, { stopReason: 'completed', output: [] })
+  f.ctx.tools.execute = async () => { throw new Error('Tool batch execution failed') }
+  await assert.rejects(f.execute('delegation_verify', { taskId: 'a' }), /Tool batch execution failed/)
+  await f.endTurn()
+  assert.equal(f.snapshot().completion.outcome, 'blocked', 'verify infrastructure error stops turn-end recovery immediately')
+  assert.equal(f.snapshot().recovery.used, 0)
+
+  // Cross-stage total cap (4) stops recovery even when stage mutates between turns
+  const f2 = await fixture()
+  await f2.plan([card('a'), card('b'), card('c')]); await f2.execute('delegation_run')
+  await f2.complete(0, { stopReason: 'completed', output: [] })
+  await f2.endTurn(); await f2.endTurn() // stage 1: used=2, total=2
+  await f2.complete(1, { stopReason: 'completed', output: [] })
+  await f2.endTurn(); await f2.endTurn() // stage 2: used=2, total=4
+  await f2.complete(2, { stopReason: 'completed', output: [] })
+  await f2.endTurn() // stage 3: used resets to 0, but totalUsed=4 >= 4 -> stops
+  assert.equal(f2.snapshot().completion.outcome, 'blocked')
+  assert.match(f2.snapshot().completion.reason, /累计 4 次/)
+})
+
+test('reviewer report schema enforces required fields dynamically and trips circuit breaker after 4 invalid attempts while keeping draft', async () => {
+  const f = await fixture({ scopedTools: true })
+  await f.plan([card('a', { complexity: 'complex' })]); await f.execute('delegation_run')
+  await f.complete(0, { stopReason: 'completed', output: [] })
+  const firstSchema = f.definition('delegation_report', 1)
+  for (const field of ['status', 'summary', 'report', 'specVerdict', 'qualityVerdict', 'issues']) {
+    assert.ok(firstSchema.parameters.required.includes(field), 'initial reviewer schema must require ' + field)
+  }
+  assert.ok(!firstSchema.parameters.required.includes('resolutions'))
+
+  // Fail first audit -> rework -> second audit schema must also require resolutions
+  await f.finishAudit(1, { specVerdict: 'fail', qualityVerdict: 'pass', issues: [{ criterion: 0, severity: 'important', finding: '缺字段', evidence: ['a.js:1'] }] })
+  await f.execute('delegation_verify', { taskId: 'a', checkIndex: 0 })
+  await f.execute('delegation_review', { taskId: 'a', verdict: 'rework' })
+  await f.complete(2, { stopReason: 'completed', output: [] })
+  const reReviewSchema = f.definition('delegation_report', 3)
+  assert.ok(!reReviewSchema.parameters.required.includes('resolutions'), 're-review schema must allow BLOCKED/NEEDS_CONTEXT without fabricating resolutions')
+
+  // Every validation failure preserves non-empty draft report immediately
+  for (let i = 0; i < 3; i++) {
+    await assert.rejects(f.report(3, { status: 'DONE', summary: '复审通过', report: '第' + i + '次草稿' }), /specVerdict.*正确示例/)
+    assert.equal(f.snapshot().tasks[0].audit.status, 'running')
+    assert.equal(f.snapshot().tasks[0].audit.report, '第' + i + '次草稿')
+  }
+  await assert.rejects(f.report(3, { status: 'DONE', summary: '复审通过', report: '完整复审草稿正文' }), /连续 4 次校验失败.*自动熔断/)
+  await waitFor(() => f.snapshot().tasks[0].audit.status === 'blocked')
+  assert.equal(f.snapshot().tasks[0].audit.issue.code, 'REPORT_SCHEMA_FAILED')
+  assert.equal(f.snapshot().tasks[0].audit.report, '完整复审草稿正文')
+})
+
+test('delegation_control steer refuses silent delivery to readonly reviewer and labels roles explicitly', async () => {
+  const f = await fixture()
+  await f.plan([card('a', { reviewPolicy: 'independent', reviewReason: '涉及权限边界' })]); await f.execute('delegation_run')
+  await f.complete(0, { stopReason: 'completed', output: [] })
+  assert.equal(f.snapshot().tasks[0].audit.status, 'running')
+
+  // Default steer targets worker and must refuse silent forwarding to readonly reviewer
+  await assert.rejects(
+    f.execute('delegation_control', { taskId: 'a', action: 'steer', message: '请修改代码修复报错' }),
+    /只读独立审查者.*target:"reviewer"/,
+  )
+  // Explicit target:'reviewer' works for read-only guidance and reports targetRole:'reviewer'
+  const steered = await f.execute('delegation_control', { taskId: 'a', action: 'steer', target: 'reviewer', message: '请重点核对第 2 条权限校验' })
+  assert.equal(steered.targetRole, 'reviewer')
+
+  // Supervision checkpoint from reviewer labels role as 独立审查者
+  f.engine.observe({ agent: f.children[1], name: 'read', callId: 'rev-read' }, { isError: false, content: [] })
+  await f.checkpoint(1, { phase: 'investigation', summary: '核查中发现口径歧义', nextStep: '等待确认', evidence: ['rev-read'], requestReview: true })
+  await waitFor(() => f.parent.injected.some(msg => msg.source.kind === 'delegation-supervision'))
+  const supervisionText = f.parent.injected.findLast(msg => msg.source.kind === 'delegation-supervision').content[0].text
+  assert.match(supervisionText, /独立审查者/)
+  assert.match(supervisionText, /target:"reviewer"/)
+})
+
+test('coordinator can cancel a running audit for immediate rework and downgrade reviewPolicy for deterministic small fixes', async () => {
+  const f = await fixture()
+  await f.plan([card('a', { reviewPolicy: 'independent', reviewReason: '首版需独立审查' })]); await f.execute('delegation_run')
+  await f.complete(0, { stopReason: 'completed', output: [] })
+  assert.equal(f.snapshot().tasks[0].audit.status, 'running')
+  const proof = await f.execute('delegation_verify', { taskId: 'a', checkIndex: 0 })
+
+  // Without cancelAudit, rework is still rejected while audit runs
+  await assert.rejects(f.execute('delegation_review', {
+    taskId: 'a', verdict: 'rework',
+    issues: [{ criterion: 0, severity: 'important', finding: '构建缺导出', evidence: [proof.ref] }],
+  }), /cancelAudit:true/)
+
+  // With cancelAudit:true and reviewPolicy:'coordinator', audit stops cleanly and next attempt skips re-audit
+  await f.execute('delegation_review', {
+    taskId: 'a', verdict: 'rework', cancelAudit: true,
+    reviewPolicy: 'coordinator', reviewReason: '仅 4 行导出修复，由主控构建命令直接实证验收',
+    issues: [{ criterion: 0, severity: 'important', finding: '构建缺导出', evidence: [proof.ref] }],
+  })
+  assert.equal(f.pending[1].receipt.disposeCount, 1, 'running reviewer must be cleanly disposed')
+  assert.equal(f.snapshot().tasks[0].status, 'running')
+  assert.equal(f.snapshot().tasks[0].reviewPolicy, 'coordinator')
+
+  await f.complete(2, { stopReason: 'completed', output: [] })
+  assert.equal(f.snapshot().tasks[0].audit, null, 'downgraded rework must not spawn a second independent reviewer')
+  assert.equal(f.calls.length, 3)
+  const proof2 = await f.execute('delegation_verify', { taskId: 'a', checkIndex: 0 })
+  const issueId = f.snapshot().tasks[0].reworkIds[0]
+  await f.execute('delegation_review', {
+    taskId: 'a', verdict: 'accept',
+    resolutions: [{ id: issueId, status: 'ADDRESSED', evidence: [proof2.ref] }],
+    findings: [{ criterionId: 'C1', finding: '构建已通过', evidence: [proof2.ref] }],
+  })
+  assert.equal(f.snapshot().completion.outcome, 'completed')
+})
+
+test('stopped single task can be taken over by coordinator to transition to review for formal verification and acceptance', async () => {
+  const f = await fixture()
+  await f.plan([card('a'), card('b')]); await f.execute('delegation_run')
+  await f.execute('delegation_control', { taskId: 'b', action: 'stop', reason: '执行者越权，主控接管处理' })
+
+  // Calling delegation_plan(continue) with new task cards returns an explicit note instead of silent confusion
+  const continued = await f.execute('delegation_plan', { relation: 'continue', goal: '重派 b', tasks: [card('b-new')] })
+  assert.match(continued.note ?? '', /未创建或覆盖.*retry.*takeover/)
+
+  await f.complete(0, { stopReason: 'completed', output: [] })
+  const proof = await f.execute('delegation_verify', { taskId: 'a', checkIndex: 0 })
+  await f.execute('delegation_review', { taskId: 'a', verdict: 'accept', findings: [{ criterionId: 'C1', finding: '已核对', evidence: [proof.ref] }] })
+  assert.equal(f.snapshot().completion, null)
+
+  // Takeover transfers responsibility into review state (never bypasses verify/review)
+  const taken = await f.execute('delegation_control', { taskId: 'b', action: 'takeover', reason: '主控已接管实施，准备核对落库并验收' })
+  assert.equal(taken.status, 'review')
+  assert.equal(taken.task.status, 'review')
+  assert.equal(taken.task.takeover.by, 'coordinator')
+  assert.equal(f.snapshot().completion, null)
+
+  const proofB = await f.execute('delegation_verify', { taskId: 'b', checkIndex: 0 })
+  const accepted = await f.execute('delegation_review', { taskId: 'b', verdict: 'accept', findings: [{ criterionId: 'C1', finding: '已核对', evidence: [proofB.ref] }] })
+  assert.equal(accepted.status, 'accepted')
+  assert.equal(accepted.completion.outcome, 'completed')
+  assert.equal(accepted.completion.deliverables.find(item => item.taskId === 'b').takeover, true)
+  assert.equal(accepted.completion.deliverables.find(item => item.taskId === 'b').takeoverReason, '主控已接管实施，准备核对落库并验收')
+})
+
+test('multi-output tasks skip premature first-write wakeups and coordinator summary hides child-only coordination failures', async () => {
+  const f = await fixture(); f.parent.session.header.cwd = f.directory
+  await f.plan([card('multi', { outputs: ['src/router.js', 'src/page.vue'], writes: ['src/router.js', 'src/page.vue'] })])
+  await f.execute('delegation_run')
+  const child = f.children[0]
+  f.engine.observe({ agent: child, name: 'write', callId: 'first-file', arguments: { file_path: path.join(f.directory, 'src/router.js') } },
+    { isError: false, content: [{ type: 'text', text: 'written' }] })
+  await tick()
+  assert.equal(f.parent.injected.length, 0, 'first file of a multi-output task must not interrupt coordinator wait')
+
+  // Child checkpoint error must not leak into coordinator discipline summary
+  await assert.rejects(f.checkpoint(0, { phase: 'p1', summary: 's', nextStep: 'n', evidence: ['nonexistent-call'] }))
+  assert.doesNotMatch(f.engine.summary(f.parent.id), /delegation_checkpoint/)
+})
+
+test('delegation_wait waitFor:running never deadlocks on un-dispatchable queued tasks across 4 blocking categories', async () => {
+  // 1) Dependency waiting (predecessor in review)
+  const f1 = await fixture()
+  await f1.plan([card('a'), card('b', { dependsOn: ['a'] })])
+  await f1.execute('delegation_run')
+  await f1.complete(0, { stopReason: 'completed', output: [] })
+  const w1 = await f1.execute('delegation_wait', { waitFor: 'running' })
+  assert.equal(w1.waited, false)
+  assert.match(w1.note, /阻塞原因.*b.*a=review/)
+
+  // 2) Predecessor failed/blocked
+  const f2 = await fixture()
+  await f2.plan([card('a'), card('b', { dependsOn: ['a'] })])
+  await f2.execute('delegation_run')
+  f2.pending[0].reject(new Error('worker crashed'))
+  await waitFor(() => f2.snapshot().tasks[0].status === 'failed')
+  const w2 = await f2.execute('delegation_wait', { waitFor: 'running' })
+  assert.equal(w2.waited, false)
+  assert.match(w2.note, /阻塞原因.*b.*a=failed/)
+
+  // 3) Predecessor cancelled (waitFor: 'running' and bare delegation_wait() must both return immediately)
+  const f3 = await fixture()
+  await f3.plan([card('a'), card('b', { dependsOn: ['a'] })])
+  await f3.execute('delegation_run')
+  await f3.execute('delegation_control', { taskId: 'a', action: 'stop', reason: '停止前置任务' })
+  const w3Running = await f3.execute('delegation_wait', { waitFor: 'running' })
+  assert.equal(w3Running.waited, false)
+  assert.match(w3Running.note, /阻塞原因.*b.*a=cancelled/)
+  const w3Any = await f3.execute('delegation_wait')
+  assert.equal(w3Any.waited, false)
+  assert.notEqual(w3Any.nextAction.type, 'wait')
+
+  // 4) Same-plan write-conflict with unaccepted review task
+  const f4 = await fixture()
+  await f4.plan([card('a', { writes: ['shared.txt'] }), card('b', { writes: ['shared.txt'] })])
+  await f4.execute('delegation_run')
+  await f4.complete(0, { stopReason: 'completed', output: [] })
+  const w4 = await f4.execute('delegation_wait', { waitFor: 'running' })
+  assert.equal(w4.waited, false)
+  assert.match(w4.note, /写域冲突/)
+})
+
+test('takeover enforces mode/plan boundaries, protects other writes, supports delegation_execute taskId, and completes via verify/audit/review', async () => {
+  // Strict mode and cancelled plans forbid takeover
+  const fStrict = await fixture({ mode: 'strict' })
+  await fStrict.plan([card('a')]); await fStrict.execute('delegation_run')
+  await fStrict.execute('delegation_control', { taskId: 'a', action: 'stop', reason: '停止任务' })
+  await assert.rejects(fStrict.execute('delegation_control', { taskId: 'a', action: 'takeover', reason: '尝试接管' }), /严格模式/)
+
+  const fCancelled = await fixture()
+  await fCancelled.plan([card('a')]); await fCancelled.execute('delegation_run')
+  await fCancelled.cancel({ reason: '取消整计划' })
+  await assert.rejects(fCancelled.execute('delegation_control', { taskId: 'a', action: 'takeover', reason: '取消后接管' }), /计划已取消/)
+
+  // Write protection, delegation_execute(taskId), and independent audit on takeover
+  const f = await fixture(); f.parent.session.header.cwd = f.directory
+  await f.plan([
+    card('a', { writes: ['src/a.js'], outputs: ['src/a.js'], reviewPolicy: 'independent', reviewReason: '高风险接口需独审' }),
+    card('b', { writes: ['src/b.js'], outputs: ['src/b.js'] }),
+  ])
+  await f.execute('delegation_run')
+  await f.execute('delegation_control', { taskId: 'a', action: 'stop', reason: '子代理受阻' })
+  await f.execute('delegation_control', { taskId: 'a', action: 'takeover', reason: '主控亲自修改 src/a.js 并走正规验收' })
+
+  // Takeover unlocks only task a's writes while keeping b protected and normal shell blocked
+  assert.equal(f.engine.coordinatorWriteBlock({ agent: f.parent, name: 'edit', arguments: { file_path: 'src/a.js' } }), undefined)
+  assert.match(f.engine.coordinatorWriteBlock({ agent: f.parent, name: 'edit', arguments: { file_path: 'src/b.js' } }), /重叠/)
+  assert.match(f.engine.coordinatorWriteBlock({ agent: f.parent, name: 'pwsh', arguments: { command: 'echo 1' } }), /普通 Shell/)
+
+  // delegation_execute with taskId allows writes inside takeover task's scope and rejects out-of-scope writes
+  await assert.rejects(f.execute('delegation_execute', {
+    taskId: 'a', tool: 'pwsh', writes: ['src/b.js'], arguments: { command: 'echo bad', workdir: f.directory },
+  }), /落在已接管任务 a 的 writes 范围内/)
+  const cmdOk = await f.execute('delegation_execute', {
+    taskId: 'a', tool: 'pwsh', writes: ['src/a.js'], arguments: { command: 'echo ok', workdir: f.directory },
+  })
+  assert.equal(cmdOk.passed, true)
+
+  // Verify -> independent audit (gracefully degrades without worker reportPath) -> review(accept)
+  const proofA = await f.execute('delegation_verify', { taskId: 'a' })
+  assert.equal(f.execute('delegation_status').then ? (await f.execute('delegation_status')).nextAction.type : null, 'audit')
+  await f.execute('delegation_audit', { taskId: 'a' })
+  await waitFor(() => f.calls.length === 3)
+  const auditPromptText = f.calls[2].request.prompt[0].text
+  assert.match(auditPromptText, /主控接管实施（无子代理报告文件）/)
+  assert.doesNotMatch(auditPromptText, /undefined/)
+  await f.finishAudit(2, { specVerdict: 'pass', qualityVerdict: 'pass', issues: [] })
+  await f.execute('delegation_review', {
+    taskId: 'a', verdict: 'accept',
+    findings: [{ criterionId: 'C1', finding: '核对通过', evidence: [proofA.results[0].ref] }],
+  })
+  await f.complete(1, { stopReason: 'completed', output: [] })
+  const proofB = await f.execute('delegation_verify', { taskId: 'b' })
+  const final = await f.execute('delegation_review', {
+    taskId: 'b', verdict: 'accept',
+    findings: [{ criterionId: 'C1', finding: '核对通过', evidence: [proofB.results[0].ref] }],
+  })
+  assert.equal(final.completion.outcome, 'completed')
+  assert.equal(final.completion.deliverables.find(d => d.taskId === 'a').takeover, true)
+  assert.equal(final.completion.deliverables.find(d => d.taskId === 'a').takeoverReason, '主控亲自修改 src/a.js 并走正规验收')
+})
+
+test('strictPermittedTools reference counting keeps concurrent same-tool checks unmasked until the last finishes', async () => {
+  const denied = new Map()
+  const attachRestrict = agent => {
+    agent.ctx.tools.restrict = ({ deny }) => {
+      denied.set(agent.id, new Set(deny))
+      return () => { denied.delete(agent.id) }
+    }
+  }
+  const f = await fixture({ scopedTools: true, mode: 'strict', onScope: attachRestrict })
+  attachRestrict(f.parent)
+  delete f.ctx.tools.view
+  delete f.ctx.tools.schemas
+  const toolList = [
+    { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } },
+    { name: 'delegation_verify', parameters: { type: 'object', properties: {} } },
+  ]
+  f.ctx.tools.getAll = () => toolList
+  f.ctx.tools.names = () => ({ restrictable: toolList.map(t => t.name) })
+  f.ctx.tools.get = name => toolList.find(t => t.name === name)
+  f.ctx.tools.registered = () => ({})
+
+  const firstGate = Promise.withResolvers(), secondGate = Promise.withResolvers()
+  let callNum = 0
+  f.ctx.tools.execute = async batch => {
+    const id = batch.calls[0].id
+    assert.ok(!denied.get(f.parent.id)?.has('read'), 'read must remain unmasked while any permitted check runs')
+    const gate = ++callNum === 1 ? firstGate.promise : secondGate.promise
+    await gate
+    assert.ok(!denied.get(f.parent.id)?.has('read'), 'read must still be unmasked before second check finishes')
+    return { results: [{ callId: id, result: { isError: false, value: 'ok', content: [{ type: 'text', text: 'ok' }] } }] }
+  }
+
+  await f.plan([card('a'), card('b')]); await f.execute('delegation_run')
+  await f.complete(0, { stopReason: 'completed', output: [] })
+  await f.complete(1, { stopReason: 'completed', output: [] })
+
+  const p1 = f.execute('delegation_verify', { taskId: 'a', checkIndex: 0 })
+  const p2 = f.execute('delegation_verify', { taskId: 'b', checkIndex: 0 })
+  await tick()
+  firstGate.resolve()
+  await p1
+  assert.ok(!denied.get(f.parent.id)?.has('read'), 'first check finishing must not re-mask read while second is active')
+  secondGate.resolve()
+  await p2
+  assert.ok(denied.get(f.parent.id)?.has('read'), 'read is re-masked once refcount reaches zero')
+})
+
+test('blocked audit transitions nextAction to handle_failure and reReview allows BLOCKED/NEEDS_CONTEXT without resolutions', async () => {
+  const f = await fixture()
+  await f.plan([card('a', { reviewPolicy: 'independent', reviewReason: '高风险须独审' })])
+  await f.execute('delegation_run')
+  await f.complete(0, { stopReason: 'completed', output: [] })
+  const proof = await f.execute('delegation_verify', { taskId: 'a' })
+
+  // Fail first audit -> rework -> second audit (reReview) submits BLOCKED without resolutions
+  await f.finishAudit(1, { specVerdict: 'fail', qualityVerdict: 'pass', issues: [{ criterion: 0, severity: 'important', finding: '缺参数校验', evidence: ['a.js:1'] }] })
+  await f.execute('delegation_review', { taskId: 'a', verdict: 'rework' })
+  await f.complete(2, { stopReason: 'completed', output: [] })
+  await f.execute('delegation_verify', { taskId: 'a' })
+
+  await f.report(3, { status: 'BLOCKED', summary: '缺少测试环境凭证', report: '复审草稿正文', reason: '无法读取配置' })
+  f.pending[3].resolve({ stopReason: 'completed', output: [] })
+  await waitFor(() => f.snapshot().tasks[0].audit.status === 'blocked')
+
+  const status = await f.execute('delegation_status')
+  assert.equal(status.nextAction.type, 'handle_failure')
+  assert.match(status.nextAction.message, /独立审查未通过|delegation_audit/)
+  assert.match(status.nextAction.message, /剩余可重试/)
+})
+
+test('rework validates all parameters before stopping audit or mutating task, and blocks downgrade when open reviewer issues exist', async () => {
+  const f = await fixture()
+  await f.plan([card('a', { reviewPolicy: 'independent', reviewReason: '高风险须独审' })])
+  await f.execute('delegation_run')
+  await f.complete(0, { stopReason: 'completed', output: [] })
+  await f.finishAudit(1, { specVerdict: 'fail', qualityVerdict: 'pass', issues: [{ criterion: 0, severity: 'important', finding: '权限漏洞', evidence: ['a.js:10'] }] })
+
+  // Cannot downgrade reviewPolicy to coordinator when an open important/critical reviewer issue exists
+  await assert.rejects(f.execute('delegation_review', {
+    taskId: 'a', verdict: 'rework', reviewPolicy: 'coordinator', reviewReason: '想省时间跳过独审',
+  }), /不能降级为 coordinator/)
+
+  // Invalid rework parameters must have zero side effects on running audit / task fields
+  const f2 = await fixture()
+  await f2.plan([card('a', { reviewPolicy: 'independent', reviewReason: '高风险须独审' })])
+  await f2.execute('delegation_run')
+  await f2.complete(0, { stopReason: 'completed', output: [] })
+  assert.equal(f2.snapshot().tasks[0].audit.status, 'running')
+  await assert.rejects(f2.execute('delegation_review', {
+    taskId: 'a', verdict: 'rework', cancelAudit: true, reviewPolicy: 'coordinator',
+    issues: [{ criterion: 0, severity: 'important', finding: '缺证据', evidence: ['nonexistent-ref'] }],
+  }), /证据/)
+  assert.equal(f2.snapshot().tasks[0].audit.status, 'running', 'failed rework validation must not stop running audit')
+  assert.equal(f2.snapshot().tasks[0].reviewPolicy, 'independent', 'failed rework validation must not mutate reviewPolicy')
+  assert.equal(f2.snapshot().tasks[0].status, 'review')
+})
+
+test('ordinary verify parameter/concurrency errors do not trigger VERIFY_INFRA_FAILED', async () => {
+  const f = await fixture()
+  await f.plan([card('a')])
+  await f.execute('delegation_run')
+  await f.complete(0, { stopReason: 'completed', output: [] })
+  await assert.rejects(f.execute('delegation_verify', { taskId: 'a', checkIndex: 99 }), /编号无效/)
+  assert.equal(f.snapshot().coordinationIssue.code, 'COORDINATION_OPERATION_FAILED')
+  await f.endTurn()
+  assert.equal(f.snapshot().completion, null, 'ordinary parameter error must not trip infra circuit breaker')
+})
+
+test('legacy persisted plans without reviewPolicy remain loadable and auditPrompt injects contextFiles, notes, and accepted dependencies', async () => {
+  const f = await fixture(); f.parent.session.header.cwd = f.directory
+  const noteRes = await f.execute('delegation_note', { kind: 'findings', content: '已知前置约束笔记' })
+  await f.plan([
+    card('dep', { outputs: ['dep.txt'], reviewPolicy: 'coordinator', reviewReason: '前置仅由主控核对' }),
+    card('main', {
+      dependsOn: ['dep'], contextFiles: ['docs/spec.md'],
+      reviewPolicy: 'independent', reviewReason: '主任务需独立审查',
+    }),
+  ])
+  await f.execute('delegation_run')
+  await f.complete(0, { stopReason: 'completed', output: [] })
+  const proofDep = await f.execute('delegation_verify', { taskId: 'dep' })
+  await f.execute('delegation_review', {
+    taskId: 'dep', verdict: 'accept',
+    findings: [{ criterionId: 'C1', finding: '前置完成', evidence: [proofDep.results[0].ref] }],
+  })
+  await waitFor(() => f.calls.length === 2)
+  await f.complete(1, { stopReason: 'completed', output: [] })
+  await waitFor(() => f.calls.length === 3)
+  const auditText = f.calls[2].request.prompt[0].text
+  assert.match(auditText, /docs\/spec\.md/)
+  assert.ok(auditText.includes(noteRes.path))
+  assert.match(auditText, /已验收前置任务 dep/)
+
+  // Simulate loading a legacy stored plan missing reviewPolicy on a complex task
+  await f.reload(async file => {
+    const stored = JSON.parse(await readFile(file, 'utf8'))
+    delete stored.plans[0].tasks[1].reviewPolicy
+    delete stored.plans[0].tasks[1].reviewReason
+    stored.plans[0].tasks[1].complexity = 'complex'
+    await writeFile(file, JSON.stringify(stored))
+  })
+  assert.equal(f.snapshot().tasks[1].reviewPolicy, undefined)
+})
+
+test('token reduction: wait deduplicates notifications, accepted tasks fold in compactResult, and coverage filters passed items', async () => {
+  const f = await fixture()
+  await writeFile(path.join(f.directory, 'result.txt'), 'ok')
+  await f.execute('delegation_plan', {
+    directory: f.directory,
+    goal: '降 token 验证',
+    decisionReason: '由两个执行者实现，主控核对。',
+    requirements: [
+      { id: 'R1', text: '要求1', evidence: 'static' },
+      { id: 'R2', text: '要求2', evidence: 'static' },
+    ],
+    tasks: [
+      card('a', { criteria: ['要求1'], requirementIds: ['R1'] }),
+      card('b', { criteria: ['要求2'], requirementIds: ['R2'] }),
+    ],
+  })
+  await f.execute('delegation_run')
+  const waiting = f.execute('delegation_wait')
+  await tick()
+  await f.complete(0, { stopReason: 'completed', output: [] })
+  const waitResult = await waiting
+  assert.equal(waitResult.notifications.length, 1)
+  assert.doesNotMatch(waitResult.notifications[0], /"nextAction":/, 'wait notification must not embed duplicate JSON')
+  assert.match(waitResult.notifications[0], /托管任务 a.*已返回：review/)
+
+  const proofA = await f.execute('delegation_verify', { taskId: 'a' })
+  await f.execute('delegation_review', {
+    taskId: 'a', verdict: 'accept',
+    findings: [{ criterionId: 'C1', status: 'pass', finding: '要求1通过', evidence: [proofA.results[0].ref] }],
+  })
+  const summaryRendered = JSON.parse(f.render('delegation_status', {}, await f.execute('delegation_status')))
+  const foldedA = summaryRendered.plan.tasks.find(t => t.id === 'a')
+  assert.equal(foldedA.status, 'accepted')
+  assert.equal(foldedA.criteria, undefined, 'accepted task in plan list omits full criteria')
+  assert.equal(foldedA.checks, undefined, 'accepted task in plan list omits full checks')
+  assert.equal(foldedA.supervision, undefined)
+  assert.equal(summaryRendered.plan.coverage.passed, 1)
+  assert.equal(summaryRendered.plan.coverage.total, 2)
+  assert.deepEqual(summaryRendered.plan.coverage.items.map(i => i.id), ['R2'], 'compactResult filters out passed coverage items')
+
+  // Single-task query and detail:'full' keep full details
+  const singleRendered = JSON.parse(f.render('delegation_status', { taskId: 'a' }, await f.execute('delegation_status', { taskId: 'a' })))
+  assert.ok(Array.isArray(singleRendered.task.criteria), 'delegation_status({taskId}) keeps full task details')
+  const fullRendered = JSON.parse(f.render('delegation_status', { taskId: 'a', detail: 'full' }, await f.execute('delegation_status', { taskId: 'a', detail: 'full' })))
+  assert.ok(Array.isArray(fullRendered.task.criteria))
+  const fullSnapshot = f.snapshot()
+  assert.deepEqual(fullSnapshot.coverage.items.map(i => i.id), ['R1', 'R2'])
+})
+
+test('delegation_control target:reviewer is restricted to steer and stop', async () => {
+  const f = await fixture()
+  await f.plan([card('a', { reviewPolicy: 'independent', reviewReason: '独审' })])
+  await f.execute('delegation_run')
+  await f.complete(0, { stopReason: 'completed', output: [] })
+  for (const action of ['retry', 'takeover', 'acknowledge']) {
+    await assert.rejects(f.execute('delegation_control', { taskId: 'a', target: 'reviewer', action, message: 'test', reason: 'test' }), /仅支持 steer 或 stop/)
+  }
+})
+
+test('takeover normalizes blocked worker execution and clears takeover flag on rework', async () => {
+  const f = await fixture()
+  await f.plan([card('a')])
+  await f.execute('delegation_run')
+  await f.report(0, { status: 'BLOCKED', summary: '环境受阻', report: '缺少数据库凭据', reason: '缺少数据库凭据' })
+  f.pending[0].resolve({ stopReason: 'completed', output: [] })
+  await waitFor(() => f.snapshot().tasks[0].status === 'blocked')
+  const taken = await f.execute('delegation_control', { taskId: 'a', action: 'takeover', reason: '主控已补齐权限并亲手处理' })
+  assert.equal(taken.task.status, 'review')
+  assert.equal(taken.task.execution.status, 'DONE')
+  assert.equal(taken.task.execution.takeover, true)
+  assert.ok(taken.task.execution.previousReportPath, 'previous worker report path must be preserved')
+
+  const proof = await f.execute('delegation_verify', { taskId: 'a' })
+  const reworked = await f.execute('delegation_review', {
+    taskId: 'a', verdict: 'rework', feedback: '改为交回执行者统一重构',
+    issues: [{ criterionId: 'C1', severity: 'important', finding: '还需补全脚本注释', evidence: [proof.results[0].ref] }],
+  })
+  assert.equal(reworked.task.takeover, undefined, 'rework must clear coordinator takeover metadata')
 })

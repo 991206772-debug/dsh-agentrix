@@ -212,7 +212,7 @@ test('a new direct request can write unrelated files while the previous plan kee
     h.turn('生成原需求产物', 'old-demand')
     await h.definitions.get('delegation_plan').execute({ goal: '生成原需求产物', relation: 'new', decisionReason: '原任务交给执行模型。',
       tasks: [{ id: 'old', title: '原任务', instructions: '生成 old.js', scope: 'old.js', outputs: ['old.js'], writes: ['old.js'],
-        complexity: 'routine', criteria: ['文件存在'], checks: [{ tool: 'read', arguments: { file_path: 'old.js' } }] }] }, { agent: h.agent, callId: 'plan-old' })
+        complexity: 'routine', reviewPolicy: 'coordinator', reviewReason: '常规文件生成由主控验收', criteria: ['文件存在'], checks: [{ tool: 'read', arguments: { file_path: 'old.js' } }] }] }, { agent: h.agent, callId: 'plan-old' })
     h.turn('另外修改独立便签', 'new-demand')
     await h.decide('新需求仅修改另一份便签，主控直接处理。', 'new')
     assert.equal(h.call('write', 'new-write', h.agent, { file_path: 'new-note.md' }), undefined)
@@ -239,7 +239,7 @@ test('host guards and request tools share managed coordination policy, including
     h.turn('开发独立接口调试工具')
     await h.definitions.get('delegation_plan').execute({ goal: '交付可验证的独立工具', relation: 'new', decisionReason: '实现交给执行模型，主控检查交付物。',
       tasks: [{ id: 'a', title: '实现页面', instructions: '只修改工具文件', scope: '隔离工具', outputs: ['tool.html'], writes: ['tool.html'],
-        dependsOn: [], complexity: 'routine', criteria: ['文件可读取'], checks: [{ tool: 'read', arguments: { file_path: 'tool.html' } }] }] },
+        dependsOn: [], complexity: 'routine', reviewPolicy: 'coordinator', reviewReason: '独立工具文件由主控检查验收', criteria: ['文件可读取'], checks: [{ tool: 'read', arguments: { file_path: 'tool.html' } }] }] },
     { agent: h.agent, callId: 'plan-coordination' })
     assert.deepEqual([...denied], ['send_message', 'team_task_create', 'team_task_update', 'wait_agent'])
     const request = Object.freeze({ sessionId: 'root', provider: 'local', model: 'coordinator', tools: Object.freeze(tools.filter(tool => !denied.has(tool.name))) })
@@ -275,7 +275,7 @@ test('native messaging remains available outside a managed plan and returns afte
     h.turn('委派核对文件')
     await h.definitions.get('delegation_plan').execute({ goal: '核对文件', relation: 'new', decisionReason: '执行者核对，主控验收。',
       tasks: [{ id: 'a', title: '核对文件', instructions: '读取 fixture.txt', scope: 'fixture.txt', outputs: ['fixture.txt'], writes: [],
-        complexity: 'routine', criteria: ['文件存在'], checks: [{ tool: 'read', arguments: { file_path: 'fixture.txt' } }] }] },
+        complexity: 'routine', reviewPolicy: 'coordinator', reviewReason: '只读核对由主控验收', criteria: ['文件存在'], checks: [{ tool: 'read', arguments: { file_path: 'fixture.txt' } }] }] },
     { agent: h.agent, callId: 'messaging-plan' })
     assert.ok(denied.has('send_message'))
     assert.match(message(), /delegation_control[\s\S]*steer/)
@@ -335,7 +335,7 @@ test('managed messaging guidance follows native Team identity and disappears aft
     h.turn('委派只读调研')
     await h.definitions.get('delegation_plan').execute({ goal: '调研文件', relation: 'new', decisionReason: '执行者调研并提交报告。',
       tasks: [{ id: 'research', title: '调研文件', instructions: '读取 fixture.txt', scope: 'fixture.txt', outputs: ['fixture.txt'], writes: [],
-        complexity: 'routine', criteria: ['事实准确'], checks: [{ tool: 'read', arguments: { file_path: 'fixture.txt' } }] }] },
+        complexity: 'routine', reviewPolicy: 'coordinator', reviewReason: '只读调研由主控核对验收', criteria: ['事实准确'], checks: [{ tool: 'read', arguments: { file_path: 'fixture.txt' } }] }] },
     { agent: h.agent, callId: 'messaging-guidance-plan' })
     assert.match(guidance.text(), /delegation_control[\s\S]*steer/)
     assert.match(guidance.text(), /send_message/)
@@ -488,7 +488,7 @@ test('state events notify only the changed session at input, tool and model boun
 
 test('a new plan must bind the actual request before it is saved, with inline confirmation supported', async () => {
   const h = await host(); await h.state(); h.turn('核对指定文件')
-  const args = { goal: '核对文件', tasks: [{ id: 'check', title: '核对文件', instructions: '读取指定文件', scope: '仅当前文件', outputs: ['fixture.txt'], writes: [], complexity: 'routine', criteria: ['文件存在'], checks: [{ tool: 'read', arguments: { path: 'fixture.txt' } }] }] }
+  const args = { goal: '核对文件', tasks: [{ id: 'check', title: '核对文件', instructions: '读取指定文件', scope: '仅当前文件', outputs: ['fixture.txt'], writes: [], complexity: 'routine', reviewPolicy: 'coordinator', reviewReason: '只读检查由主控验收', criteria: ['文件存在'], checks: [{ tool: 'read', arguments: { path: 'fixture.txt' } }] }] }
   const execute = values => h.definitions.get('delegation_plan').execute(values, { agent: h.agent })
   try {
     await assert.rejects(execute(args), /关联/)
@@ -609,7 +609,7 @@ test('managed shell feedback names native reading and supplement tools without r
   try {
     await h.definitions.get('delegation_plan').execute({ goal: '实现页面', decisionReason: '执行者实现页面，主控核对。',
       tasks: [{ id: 'ui', title: '实现页面', instructions: '仅改 client.js', scope: 'client.js', outputs: ['client.js'], writes: ['client.js'],
-        complexity: 'routine', criteria: ['页面正确'], checks: [{ tool: 'read', arguments: { file_path: 'client.js' } }] }] }, { agent: h.agent })
+        complexity: 'routine', reviewPolicy: 'coordinator', reviewReason: '页面修改由主控核对验收', criteria: ['页面正确'], checks: [{ tool: 'read', arguments: { file_path: 'client.js' } }] }] }, { agent: h.agent })
     h.turn('补充：折叠任务卡并修正对齐', 'supplement-ui')
     const denial = h.call('pwsh', 'css-query', h.agent, { command: 'Select-String -Path client.js -Pattern alignment' })
     assert.match(denial, /read\/grep\/glob/)
@@ -634,7 +634,7 @@ test('managed work protects its declared files without blocking unrelated direct
   try {
     await h.definitions.get('delegation_plan').execute({ goal: '实现功能', decisionReason: '执行者负责独立实现，主控验收。',
       tasks: [{ id: 'owned', title: '实现模块', instructions: '修改 owned.js', scope: 'owned.js', outputs: ['owned.js'], writes: ['owned.js'],
-        complexity: 'routine', criteria: ['模块符合要求'], checks: [{ tool: 'read', arguments: { file_path: 'owned.js' } }] }] }, { agent: h.agent })
+        complexity: 'routine', reviewPolicy: 'coordinator', reviewReason: '模块实现由主控验收', criteria: ['模块符合要求'], checks: [{ tool: 'read', arguments: { file_path: 'owned.js' } }] }] }, { agent: h.agent })
     assert.equal(h.call('edit', 'independent', h.agent, { file_path: 'notes.md' }), undefined)
     assert.match(h.call('edit', 'overlap', h.agent, { file_path: 'owned.js' }), /产物|重叠/)
     assert.match(h.call('pwsh', 'unknown-write', h.agent, { command: 'arbitrary command' }), /验证|产物|写入/)
@@ -876,7 +876,7 @@ test('a permitted coordinator command exposes its native shell activity without 
     h.turn('后端由执行者处理，主控独立修改前端')
     await h.definitions.get('delegation_plan').execute({ goal: '前后端分别实现', relation: 'new', decisionReason: '后端委派，主控完成独立前端范围。',
       tasks: [{ id: 'backend', title: '后端', instructions: '实现后端接口', scope: 'backend.js', outputs: ['backend.js'], writes: ['backend.js'],
-        complexity: 'routine', criteria: ['接口符合约定'], checks: [{ tool: 'read', arguments: { file_path: 'backend.js' } }] }] },
+        complexity: 'routine', reviewPolicy: 'coordinator', reviewReason: '常规后端实现由主控验收', criteria: ['接口符合约定'], checks: [{ tool: 'read', arguments: { file_path: 'backend.js' } }] }] },
     { agent: h.agent, callId: 'plan-coordinator-command' })
     h.ctx.tools.execute = async exec => {
       assert.equal(h.call(exec.name, exec.callId, exec.agent, exec.arguments), undefined)
@@ -939,7 +939,7 @@ test('workflow-hidden acceptance tools do not mark delegation unavailable or poi
     assert.ok(sections.some(section => /待关联用户消息[\s\S]*委派.*start:true/.test(section.text())), 'pending-message guidance must offer combined dispatch rather than require a separate classification call')
     await h.definitions.get('delegation_plan').execute({ goal: '调研并总结项目', decisionReason: '执行者调研，主控在正式报告返回后验证验收。',
       tasks: [{ id: 'investigation', title: '项目调研', instructions: '读取实际文件并形成报告', scope: '调研', outputs: ['findings.md'], writes: ['findings.md'],
-        complexity: 'routine', criteria: ['报告符合项目事实'], checks: [{ tool: 'read', arguments: { file_path: 'findings.md' } }] }] },
+        complexity: 'routine', reviewPolicy: 'coordinator', reviewReason: '只读调研报告由主控核对验收', criteria: ['报告符合项目事实'], checks: [{ tool: 'read', arguments: { file_path: 'findings.md' } }] }] },
     { agent: h.agent, callId: 'plan-investigation' })
     assert.ok(denied.has('delegation_verify') && denied.has('delegation_review'))
     const requestTools = h.ctx.tools.schemas(h.agent)
@@ -1132,7 +1132,9 @@ test('routing tool schemas distinguish delegation payoff, execution difficulty a
     assert.match(plan.decisionReason.description, /收益.*开销/)
     assert.match(task.complexity.description, /未决.*难点/)
     assert.match(task.complexityReason.description, /发布/)
-    assert.match(task.reviewPolicy.description, /新任务.*显式/)
+    assert.match(task.reviewPolicy.description, /新任务.*必填|新任务.*显式/)
+    assert.ok(plan.tasks.items.required.includes('reviewPolicy'))
+    assert.ok(plan.tasks.items.required.includes('reviewReason'))
     assert.match(h.definitions.get('delegation_audit').description, /reviewPolicy.*independent.*coordinator/)
     assert.deepEqual(task.complexity.enum, ['routine', 'complex'])
     assert.deepEqual(task.reviewPolicy.enum, ['coordinator', 'independent'])
@@ -1222,7 +1224,7 @@ test('history and archive routes expose saved tasks, Markdown downloads, and rea
     }
     await call('delegation_plan', { goal: '保留接口测试档案', tasks: [{
       id: 'a', title: '核对文件', instructions: '读取测试文件', scope: '测试数据', outputs: ['fixture.txt'], writes: [],
-      complexity: 'routine', criteria: ['文件内容符合要求'], checks: [{ tool: 'read', arguments: { path: 'fixture.txt' } }],
+      complexity: 'routine', reviewPolicy: 'coordinator', reviewReason: '只读检查由主控验收', criteria: ['文件内容符合要求'], checks: [{ tool: 'read', arguments: { path: 'fixture.txt' } }],
     }] })
     h.emit('session/event', { id: 'root' }, { type: 'user/message', data: { id: 'cancel-history', source: { kind: 'user' }, content: '取消当前计划' } })
     await call('delegation_cancel', { reason: '用户取消当前计划', messageId: 'cancel-history' })
@@ -1263,7 +1265,7 @@ test('plans retain the original human request across approval turns and state is
     await h.decide(undefined, 'continue')
     const plan = await h.definitions.get('delegation_plan').execute({ goal: '模型整理后的目标', decisionReason: '执行者核对文件后由主控独立验收。', tasks: [{
       id: 'a', title: '核对文件', instructions: '读取测试文件', scope: '测试数据', outputs: ['fixture.txt'], writes: [],
-      complexity: 'routine', criteria: ['内容符合要求'], checks: [{ tool: 'read', arguments: { path: 'fixture.txt' } }],
+      complexity: 'routine', reviewPolicy: 'coordinator', reviewReason: '只读检查由主控验收', criteria: ['内容符合要求'], checks: [{ tool: 'read', arguments: { path: 'fixture.txt' } }],
     }] }, { agent: h.agent, callId: 'plan', signal: new AbortController().signal })
     assert.equal(plan.plan.source.messageId, '1')
     assert.equal(plan.plan.source.text, '修复登录失败提示，并补充测试')
@@ -1549,5 +1551,38 @@ test('configuration exposes authoritative ranges and rejects stale or concurrent
     const external = await h.request('POST', { revision: latest.revision, maxParallel: 1 })
     assert.equal(external.status, 409)
     assert.equal(external.payload.maxParallel, 2)
+  } finally { await h.close() }
+})
+
+test('modern DSH ToolRegistry getAll fallback keeps delegation availability accurate without schemas()', async () => {
+  const h = await host(); await h.state()
+  try {
+    const tools = [...h.definitions.values()]
+    delete h.ctx.tools.schemas
+    h.ctx.tools.getAll = () => tools
+    h.turn('核对配置')
+    const state = await h.state()
+    assert.equal(state.delegationAvailability.status, 'available')
+    assert.deepEqual(state.delegationAvailability.missingTools, [])
+  } finally { await h.close() }
+})
+
+test('failed apply_patch tracks actual patch targets and clears once the target file is patched or edited successfully', async () => {
+  const h = await host(); await h.state(); h.turn('修改配置文件')
+  try {
+    const patchText = '*** Begin Patch\n*** Update File: src/locale/en_US.json\n@@\n- old\n+ new\n*** End Patch'
+    assert.equal(h.call('apply_patch', 'patch-fail-1', h.agent, { input: patchText }), undefined)
+    h.emit('tools/result', { name: 'apply_patch', callId: 'patch-fail-1', agent: h.agent, arguments: { input: patchText } },
+      { isError: true, content: [{ type: 'text', text: 'Error: Patch rejected before any change' }] })
+    let state = await h.state()
+    assert.equal(state.execution.unresolvedChanges.length, 1)
+    assert.equal(state.execution.unresolvedChanges[0].target, 'src/locale/en_US.json')
+
+    // Subsequent edit on the same target clears the failed apply_patch entry
+    assert.equal(h.call('edit', 'edit-ok-1', h.agent, { file_path: 'src/locale/en_US.json' }), undefined)
+    h.emit('tools/result', { name: 'edit', callId: 'edit-ok-1', agent: h.agent, arguments: { file_path: 'src/locale/en_US.json' } },
+      { isError: false, content: [{ type: 'text', text: 'updated' }] })
+    state = await h.state()
+    assert.deepEqual(state.execution.unresolvedChanges, [])
   } finally { await h.close() }
 })
