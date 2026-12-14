@@ -21,14 +21,14 @@ auto 未托管普通操作无需先取得判断许可，漏记不会拦截或额
 | `delegation_models` | 与派发共用托管模型授权和解析检查；默认检查后续执行模型，可选 role: reviewer；taskId 查看启动快照，检查通过不代表服务商已响应 |
 | `delegation_decide` | 主控提供 `relation: new/continue/update/question`；新需求或方案变化时提供 `mode: direct/delegate` 和非空 `reason`（最多 500 字）。多条待关联消息须给真实 `messageId` |
 | `delegation_inspect` | `operation: list/git_status/runtime_versions`，通过原生工具管线运行固定的只读检查。可指定当前会话工作区内的 `directory`。目录/Git 每次最多显示 200 项。版本检查固定查询 Node、Python、Docker，返回各项是否可用及版本 |
-| `delegation_execute` | 托管期间主控在独立范围执行 `pwsh/bash`。提供原生 `arguments`（含已存在的 `workdir`）和非空 `writes`。相对 writes 基于 workdir，允许创建尚不存在的子目录。写入范围须独立于本计划的全部子任务。每次执行一条，后台作业结束后才释放执行位置。结果单独报告 |
+| `delegation_execute` | 托管期间主控在独立范围执行 `pwsh/bash`，或显式传 `taskId` 关联已由主控接管（`takeover`）且未验收的单任务于其写入范围内施工。提供原生 `arguments`（含已存在的 `workdir`）和非空 `writes`。相对 writes 基于 workdir，允许创建尚不存在的子目录。写入范围不得与其他未验收受保护任务重叠。每次执行一条，后台作业结束后才释放执行位置。结果单独报告 |
 | `delegation_note` | `kind: task_plan/findings/progress` 和 `content`；保存本会话本需求的专用记录并返回路径，最多 64 KiB |
 | `delegation_plan` | 有待关联消息时 `decisionReason` 必填；从 direct 改为 delegate 用 `relation:update` 并在派发前简短说明理由。`start:true` 一次记录、建计划并派发；省略 start 或填 false 仍仅保存。子工程用 `directory` 明确工程目录 |
 | `delegation_run` | 启动已有未启动计划，或明确处理问题后继续；合并派发后无需重复调用 |
-| `delegation_wait` | 等待现有任务的报告、后台作业结果、故障或用户新消息；原代理继续运行，不轮询模型、不消耗纠偏次数 |
+| `delegation_wait` | 等待现有任务的报告、后台作业结果、故障或用户新消息；原代理继续运行，不轮询模型、不消耗纠偏次数。已有待验证任务但需继续等其余真实运行中任务时可传 `waitFor:"running"`；无真实事件源可等时立即返回具体阻塞原因与下一步 |
 | `delegation_status` | 无计划也可查询当前消息；默认摘要；taskId、detail:full 返回单任务完整报告和证据；messageId、detail:full 返回本会话消息原文，不能混用任务参数 |
 | `delegation_checkpoint` | 长调查、阶段转换或阻塞时记录结论；evidence 为 1~8 个本执行者本次成功工具的 callId 字符串，不接受对象、结果说明或 jobId。可选 requestReview:true 请原主控核对；短任务直接交报告 |
-| `delegation_control` | `steer` 向原执行者补充或纠偏，`acknowledge` 记录对补充消息的答复，`stop` 停止单项任务并说明原因，`retry` 按失败原因重试。正常返回的任务可直接验收 |
+| `delegation_control` | `steer` 默认向运行中的执行者补充或纠偏（给只读审查者发核查指引须显式传 `target:"reviewer"`），`stop` 停止单项任务或仅停独立审查（`target:"reviewer"` 仅限 `steer`/`stop`），`retry` 按失败原因重试，`takeover` 在非严格模式下将已停止/阻塞单任务转为责任转移待验证态（`review`，仍须正规 `delegation_verify`/`delegation_review` 验收），`acknowledge` 记录对补充消息的答复 |
 | `delegation_verify` | 按顺序执行检查。转后台时返回 `running`，插件收到退出结果后回填原检查项，下一次批量验证从未执行的步骤继续。可用 `checkIndex` 重验单项 |
 | `delegation_report` | 当前执行者或审查者提交身份绑定的完整报告，工具确认后自动结束，主控不能代报 |
 | `delegation_audit` | 请求独立审查；reviewPolicy 为 independent 时必须审查，未指定时兼容 complex 自动审查；失败后须给出原因处理说明才重试 |
@@ -112,7 +112,7 @@ delegation_verify({taskId: 'login-tests', checkIndex: 1})
 
 执行者结束前调用 `delegation_report({status,summary,report,reason?,concerns?})`。`status` 为 `DONE`、`DONE_WITH_CONCERNS`、`NEEDS_CONTEXT` 或 `BLOCKED`；后两项必须说明 `reason`，有疑点必须列 `concerns`。完整 `report` 最多 24000 字符，超限明确报错，不能静默截断。报告保存在任务档案的 `reports/<taskId>/`，实现与审查、不同执行次数分别存放。辅助档案暂时不可写时，必需的任务快照仍保留全文并提示记录问题。
 
-新任务应显式填写 `reviewPolicy` 和 `reviewReason`（非空，最多 1000 字）。`coordinator` 由主控实际验证并逐条验收；`independent` 在此基础上增加独立审查。主控按错误风险和独立核查价值决定，不把执行复杂度当成风险：权限、破坏性数据操作、并发等高风险工作使用独立审查。只填一项或填写未知方式会在派发前报错；两者均省略时兼容旧流程，`complex` 自动审查，`routine` 按需审查。历史任务不改写审查合同，新字段保存在任务快照、状态摘要、页面与 Markdown 中。
+新任务必须显式填写 `reviewPolicy` 和 `reviewReason`（非空，最多 1000 字）。`coordinator` 由主控实际验证并逐条验收；`independent` 在此基础上增加独立审查。主控按错误风险和独立核查价值决定，不把执行复杂度当成风险：常规开发与契约实现优先填 `coordinator`，权限、破坏性数据操作、并发等高风险工作填 `independent`。新建计划缺少任一项或填写未知方式会在派发前报错；历史持久化旧计划仍保留原有兼容规则（未填写时 `complex` 自动审查，`routine` 按需审查）。历史任务不改写审查合同，新字段保存在任务快照、状态摘要、页面与 Markdown 中。
 
 需要独立审查的任务返回后自动排队；审查者只允许 `read/grep/glob` 和提交报告，禁止修改、命令执行或继续派代理。审查报告必须同时提供 `specVerdict` 与 `qualityVerdict`（`pass/fail`），以及具体 `issues`。审查未结束或有未解决重要问题时不能验收。审查结果是额外检查，主控仍须实际运行验证。测试通过不能代替视觉还原或真实场景验证。
 

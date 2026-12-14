@@ -18,8 +18,8 @@
 | `dependsOn` | 本计划内的前置任务编号，禁止循环依赖 |
 | `complexity` | `routine`：方案明确、按已有材料执行；`complex`：仍有跨资料推理或设计取舍的未决难点。只说明执行难度，不决定是否委派或改变执行模型 |
 | `complexityReason` | 可选，新计划应说明实际难点或普通执行依据；篇幅长、要发布或重要不足以单独判复杂，主控已解决的判断不重复计入；历史缺失显示未记录 |
-| `reviewPolicy` | 接口可选，新任务应显式填写：`coordinator` 主控验证验收，`independent` 额外独立审查；按错误后果选择。两项审查字段均省略时兼容 complex 自动审查的旧约定 |
-| `reviewReason` | 指定 `reviewPolicy` 时必填，非空且最多 1000 字，说明风险与审查必要性；高风险工作使用 independent |
+| `reviewPolicy` | 新任务必填：`coordinator` 主控验证验收，`independent` 额外独立审查；按错误后果选择，常规开发优先 `coordinator`（历史持久化旧计划保留兼容） |
+| `reviewReason` | 新任务必填，非空且最多 1000 字，说明风险与审查必要性；高风险工作使用 `independent` |
 | `criteria` | 能逐条核对的用户要求与必要正确性验证；主控建议不自动成为硬性标准 |
 | `requirementIds` | 登记计划级 `requirements` 后，按 `criteria` 顺序引用原需求编号；相同原文可省略由程序匹配 |
 | `acceptance` | 可选，逐条指定 `criterionId`、最低证据类型及 `checks` 下标；登记原需求后可由程序生成 |
