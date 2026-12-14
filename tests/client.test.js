@@ -83,6 +83,37 @@ test('a cancellation popup answers the native question with one click in its own
   } finally { f.close() }
 })
 
+test('live progress excludes a cancelled task from review counts and cards but keeps its history', async () => {
+  const sessionId = 'session-current'
+  const plan = { sessionId, protocolVersion: 2, status: 'running', tasks: [
+    ...['a', 'b', 'c'].map(id => ({ id, title: '核对 ' + id, status: 'review', audit: { status: 'running' } })),
+    { id: 'd', title: '重复检查', status: 'queued' },
+  ] }
+  const f = await sidebarFixture(undefined, { fetchState: async () => ({ ok: true, json: async () => ({
+    ok: true, sessionId, plans: [structuredClone(plan)], sessions: [] }) }) })
+  const dock = f.mountDock(sessionId), view = f.mountView(sessionId), action = f.mountAction(sessionId)
+  const label = () => dock.nodes('summary')[0].props['aria-label']
+  const cards = () => view.nodes('details').map(node => node.props?.['data-acceptance-task']).filter(Boolean)
+  try {
+    await dock.flush(); await view.flush(); await action.flush()
+    assert.match(label(), /4 项任务.*等待 1.*验收 0\/4/)
+    assert.deepEqual(cards(), ['a', 'b', 'c', 'd'])
+    Object.assign(plan.tasks[3], { status: 'cancelled', stop: { reason: '无需重复检查', at: 100 } })
+    await dock.tick(); await action.flush(); await view.tick()
+    assert.match(label(), /3 项任务.*审查中 3.*验收 0\/3/)
+    assert.equal(dock.nodes('div').find(node => node.props?.className === 'ddf-chat-dock').props['data-tone'], 'progress')
+    assert.doesNotMatch(dock.text(), /重复检查/)
+    assert.match(action.text(), /已验收 0\/3/)
+    assert.deepEqual(cards(), ['a', 'b', 'c'])
+    assert.match(flatten(view.nodes('button').find(node => node.props?.['data-acceptance-tab'] === 'tasks')), /任务与核对 3/)
+    assert.match(flatten(view.nodes('section').find(node => node.props?.['data-acceptance-conclusion'])), /已返回 3\/3/)
+    assert.match(flatten(acceptancePanel(view, 'process')), /无需重复检查/)
+    Object.assign(plan.tasks[0], { status: 'accepted', audit: { status: 'completed' } })
+    await dock.tick()
+    assert.match(label(), /3 项任务.*审查中 2.*验收 1\/3/)
+  } finally { dock.close(); view.close(); action.close(); f.close() }
+})
+
 test('acceptance task labels distinguish pending review, errors, cancellation and capacity waiting', async () => {
   const request = { messageId: 'acceptance-labels', text: '核对独立审查与执行状态' }
   const plan = { sessionId: 'session-current', source: request, status: 'running', tasks: [
@@ -104,7 +135,7 @@ test('acceptance task labels distinguish pending review, errors, cancellation an
       'a running independent review must not also count as awaiting coordinator acceptance')
     assert.match(flatten(card('failed')), /执行失败/)
     assert.match(flatten(card('blocked')), /已阻塞/)
-    assert.match(flatten(card('cancelled')), /已取消/)
+    assert.equal(card('cancelled'), undefined)
     assert.match(flatten(card('waiting')), /待派单/)
     assert.doesNotMatch(flatten(card('waiting')), /等待前置/)
     plan.tasks[0].audit = { status: 'completed', forAttempt: 2, specVerdict: 'fail', qualityVerdict: 'pass' }

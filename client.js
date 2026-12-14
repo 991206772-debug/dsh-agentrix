@@ -1185,6 +1185,12 @@ window.__ModuleLoader__.load({
 
     const useNoChat = selector => selector(undefined)
 
+    // Stopped plans and receipts describe the original scope. Live progress counts only work still in scope.
+    function progressTasksOf(plan) {
+      const tasks = plan?.tasks ?? []
+      return plan?.completion || chatStatusKey(plan) === 'stopped' ? tasks : tasks.filter(task => task.status !== 'cancelled')
+    }
+
     function chatStatusKey(plan) {
       if (planCoveragePending(plan?.completion)) return 'plan_completed'
       if (plan?.completion) return { completed: 'completed', cancelled: 'stopped', blocked: 'blocked', partial: 'partial' }[plan.completion.outcome]
@@ -1231,7 +1237,7 @@ window.__ModuleLoader__.load({
       const request = historicalReceipt ? session.latestMessage : session?.source
       const route = plan?.routing ?? session?.route
       if (!route && !plan && !request && !result.error) return null
-      const tasks = plan?.tasks ?? []
+      const tasks = progressTasksOf(plan)
       const done = tasks.filter(task => task.status === 'accepted').length
       const running = tasks.filter(task => ['starting', 'running'].includes(task.status) || ['starting', 'running'].includes(task.audit?.status)).length
       const status = chatStatusKey(plan)
@@ -1264,12 +1270,11 @@ window.__ModuleLoader__.load({
 
     function chatProblem(plan) {
       if (!plan || plan.status === 'accepted') return null
-      const unfinished = (plan.tasks ?? []).filter(task => task.status !== 'accepted')
-      const stopped = plan.status === 'cancelled' || plan.cancelled || unfinished.length > 0 && unfinished.every(task => task.status === 'cancelled')
-      const affected = (plan.tasks ?? []).map(task => !stopped && ['failed', 'blocked'].includes(task.audit?.status) ? { ...task.audit, title: task.audit.title || task.title } : task).filter(task => stopped
+      const tasks = progressTasksOf(plan), stopped = chatStatusKey(plan) === 'stopped'
+      const affected = tasks.map(task => !stopped && ['failed', 'blocked'].includes(task.audit?.status) ? { ...task.audit, title: task.audit.title || task.title } : task).filter(task => stopped
         ? task.status !== 'accepted' : ['failed', 'blocked', 'cancelled'].includes(task.status))
       if (!affected.length && !['failed', 'blocked'].includes(plan.status)) {
-        const pending = (plan.tasks ?? []).flatMap(task => [task, ...(task.audit ? [task.audit] : [])])
+        const pending = tasks.flatMap(task => [task, ...(task.audit ? [task.audit] : [])])
           .filter(task => ['starting', 'running'].includes(task.status) && task.supervision?.pending)
         return pending.length ? { kind: 'supervision', primary: pending[0], tasks: pending, affected: pending.length } : null
       }
@@ -1477,7 +1482,7 @@ window.__ModuleLoader__.load({
     function serviceProblem(plan) {
       if (!plan || plan.cancelled || plan.status === 'cancelled') return null
       if (plan.coordinatorIssue && !plan.coordinatorIssue.resolvedAt) return plan.coordinatorIssue
-      return (plan.tasks ?? []).flatMap(task => task.audit ? [task, task.audit] : [task])
+      return progressTasksOf(plan).flatMap(task => task.audit ? [task, task.audit] : [task])
         .find(task => ['failed', 'blocked'].includes(task.status) && ['MODEL_SERVICE_QUOTA', 'MODEL_SERVICE_RATE_LIMIT', 'MODEL_SERVICE_REQUEST_REFUSED'].includes(task.issue?.code))?.issue
     }
 
@@ -2198,14 +2203,14 @@ window.__ModuleLoader__.load({
     }
 
     function ChatLiveProgress({ t, plan, state, openView, error, overview = false }) {
-      const tasks = plan?.tasks ?? [], accepted = tasks.filter(task => task.status === 'accepted').length
+      const tasks = progressTasksOf(plan), accepted = tasks.filter(task => task.status === 'accepted').length
       if (!tasks.length || plan.completion || accepted === tasks.length && plan.protocolVersion < 2) return null
       const decisionState = planDecisionState(plan, state)
       const concurrent = decisionState !== plan && decisionState.decision?.mode === 'direct' && plan.decision?.mode === 'delegate'
       const live = task => ['starting', 'running'].includes(task.status)
       const running = tasks.filter(task => live(task) || live(task.audit ?? {})).length
       const waiting = tasks.filter(task => task.status === 'queued' || task.audit?.status === 'queued').length
-      const waitingOnDependencies = task => (task.dependsOn ?? []).some(id => tasks.some(other => other.id === id && other.status !== 'accepted'))
+      const waitingOnDependencies = task => (task.dependsOn ?? []).some(id => plan.tasks.some(other => other.id === id && other.status !== 'accepted'))
       const routeOf = task => task?.modelRoute?.actual ?? task?.modelRoute?.resolved ?? task?.modelRoute?.requested ?? task?.model
       const current = (task, target = task) => {
         if (live(target)) {
@@ -2374,7 +2379,7 @@ window.__ModuleLoader__.load({
       } else if (missing) {
         summary = t('dock.unavailable'); content = missing; tone = 'service'
       } else if (plan) {
-        const tasks = plan.tasks ?? [], status = chatStatusKey(plan), done = tasks.filter(task => task.status === 'accepted').length
+        const tasks = progressTasksOf(plan), status = chatStatusKey(plan), done = tasks.filter(task => task.status === 'accepted').length
         const running = tasks.filter(task => ['starting', 'running'].includes(task.status) || ['starting', 'running'].includes(task.audit?.status)).length
         summary = status === 'stopped' ? t(done ? 'completion.partialStopped' : 'completion.cancelled')
           : tasks.length ? fill(t('dock.taskCount'), { count: tasks.length }) : t('chat.' + status)
@@ -2613,7 +2618,7 @@ window.__ModuleLoader__.load({
 
     function ChatPlanProblem({ t, plan, problem, openView, error, compact = false, ownerId }) {
       if (!problem) return null
-      const task = problem.primary, tasks = plan.tasks ?? []
+      const task = problem.primary, tasks = progressTasksOf(plan)
       const issue = taskServiceIssue(t, task), refused = requestRefused(task) && problem.kind !== 'stopped'
       const recorded = problem.kind === 'supervision' ? task.supervision.pending.reason : task?.stop?.reason || issue?.message || task?.error
       const reason = typeof recorded === 'string' && recorded.trim() && !/^(error|子任务停止原因：error)$/i.test(recorded.trim())
@@ -3105,7 +3110,7 @@ window.__ModuleLoader__.load({
     }
 
     function blockersOf(plan) {
-      const tasks = plan?.tasks ?? []
+      const tasks = progressTasksOf(plan)
       return tasks.map(task => ['failed', 'blocked'].includes(task.audit?.status)
         ? { ...task.audit, title: task.audit.title || task.title } : task)
         .filter(task => ['failed', 'blocked'].includes(task.status))
@@ -3972,7 +3977,7 @@ window.__ModuleLoader__.load({
 `
 
     function DashboardPage({ t, state, sessionId, plan, openView, enabledView, onFix, detailsOpen, onToggleDetails, notice, updatedAt, connection, member, onMember, onOpenTask, selectedTask, feedRef, onFeedScroll, onLatest, showLatest, history, onMore, artifactActions, onCopyConclusion, copyState, activeTab, onSelectTab, fileQuery, onFileQuery, fileGrouped, onToggleFileGrouped, showFullEvidence, onToggleFullEvidence, onCopyText, copyNotice }) {
-      const tasks = plan?.tasks ?? [], status = dashboardStatusKey(plan)
+      const tasks = progressTasksOf(plan), status = dashboardStatusKey(plan)
       const statusLabel = plan?.completion ? completionLabel(t, plan.completion) : status === 'accepted' && plan.protocolVersion >= 2
         ? t('chat.receiptPending') : t({ failed: 'view.boardFailed', accepted: 'view.boardDone', review: 'view.boardReview' }[status] || 'status.' + status)
       const returned = tasks.filter(task => ['review', 'accepted'].includes(task.status)).length
@@ -3980,7 +3985,9 @@ window.__ModuleLoader__.load({
       const running = pending.filter(task => ['starting', 'running'].includes(task.status) || ['starting', 'running'].includes(task.audit?.status)).length
       const rootTask = status === 'cancelled' ? null : dashboardRootTask(tasks)
       const orderedTasks = rootTask ? [rootTask, ...tasks.filter(task => task !== rootTask)] : tasks
-      const expandedTask = orderedTasks.some(task => task.id === selectedTask) ? selectedTask : orderedTasks[0]?.id
+      const records = plan?.tasks ?? []
+      const drawerTasks = rootTask ? [rootTask, ...records.filter(task => task !== rootTask)] : records
+      const expandedTask = drawerTasks.some(task => task.id === selectedTask) ? selectedTask : drawerTasks[0]?.id
       const blockers = plan ? blockersOf(plan) : [], modelBlock = blockers.find(task => task.issue?.code === 'MODEL_CONFIG_INVALID')
       const session = state?.sessions?.find(item => item.sessionId === sessionId), request = session?.source
       const route = plan?.routing || session?.route, sessionTitle = plan?.sessionTitle || session?.sessionTitle
@@ -4268,11 +4275,11 @@ window.__ModuleLoader__.load({
             hidden: !detailsOpen, 'aria-label': t('focus.tasks') },
             h('div', { className: 'ddf-focus-drawer-head' }, h('h2', null, t('focus.tasks'))),
             plan ? h('section', { 'data-task-list': '' },
-              h('div', { className: 'ddf-board-section-head' }, h('h2', { className: 'ddf-board-section-title' }, t('view.boardTasks')), h('span', { className: 'ddf-board-section-note' }, fill(t('view.boardTaskCount'), { count: tasks.length }))),
-              h('div', { className: 'ddf-board-task-list' }, ...orderedTasks.map(task => h('details', { key: task.id, className: 'ddf-focus-task', open: detailsOpen && task.id === expandedTask },
-                h('summary', null, h('strong', null, task.title || task.id), h('span', null, t(task.status === 'queued' && (task.dependsOn ?? []).some(id => tasks.some(other => other.id === id && other.status !== 'accepted')) ? 'accordion.dependency' : 'status.' + task.status))),
+              h('div', { className: 'ddf-board-section-head' }, h('h2', { className: 'ddf-board-section-title' }, t('view.boardTasks')), h('span', { className: 'ddf-board-section-note' }, fill(t('view.boardTaskCount'), { count: drawerTasks.length }))),
+              h('div', { className: 'ddf-board-task-list' }, ...drawerTasks.map(task => h('details', { key: task.id, className: 'ddf-focus-task', open: detailsOpen && task.id === expandedTask },
+                h('summary', null, h('strong', null, task.title || task.id), h('span', null, t(task.status === 'queued' && (task.dependsOn ?? []).some(id => drawerTasks.some(other => other.id === id && other.status !== 'accepted')) ? 'accordion.dependency' : 'status.' + task.status))),
                 h(DashboardTaskCard, { t, task, plan, rootTask, onFix, artifactActions }))))) : null,
-            h('p', { className: 'ddf-focus-record-note' }, t('view.boardReturned') + ' ' + returned + '/' + tasks.length,
+            h('p', { className: 'ddf-focus-record-note' }, t('view.boardReturned') + ' ' + returned + '/' + drawerTasks.length,
               plan?.activationBudget ? ' · ' + t('view.boardAttempts') + ' ' + plan.activationBudget.used + '/' + plan.activationBudget.limit : ''))))) : null
 
       const segTabs = availableTabs.length ? h('div', { className: 'ddf-acc-seg-wrap' },
