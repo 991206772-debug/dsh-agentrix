@@ -6192,3 +6192,45 @@ test('takeover normalizes blocked worker execution and clears takeover flag on r
   })
   assert.equal(reworked.task.takeover, undefined, 'rework must clear coordinator takeover metadata')
 })
+
+test('managed worker verify loop supervises at 2, trips circuit breaker at 3, blocks 4th in guardChild, and clears on edit or steer', async () => {
+  const f = await fixture()
+  await f.plan([card('worker-task', { writes: ['src/app.js'], outputs: ['src/app.js'] })])
+  await f.execute('delegation_run')
+  const child = f.children[0]
+  const payload = (jobId, ts) => ({
+    jobId,
+    timestamp: ts,
+    prd: 'prd.md',
+    inputSha256: 'hash-w1',
+    build: { status: 'passed' },
+    test: { status: 'failed' },
+    hygiene: { status: 'passed' },
+    acceptance: { pendingIds: ['W1'] },
+  })
+  const runChildVerify = (callId, jobId, ts) => {
+    const exec = { agent: child, name: 'devflow_verify', callId, arguments: { prd: 'prd.md' } }
+    assert.equal(f.engine.guardChild(exec), undefined)
+    f.engine.observe(exec, { isError: false, value: payload(jobId, ts), content: [{ type: 'text', text: JSON.stringify(payload(jobId, ts)) }] })
+  }
+
+  runChildVerify('cv-1', 'job-1', '2026-12-14T11:00:00Z')
+  assert.equal(f.snapshot().tasks[0].supervision.pending, null)
+
+  runChildVerify('cv-2', 'job-2', '2026-12-14T11:01:00Z')
+  await waitFor(() => f.snapshot().tasks[0].supervision.pending?.code === 'VERIFY_STALLED_NOTICE')
+
+  runChildVerify('cv-3', 'job-3', '2026-12-14T11:02:00Z')
+  await waitFor(() => f.snapshot().tasks[0].supervision.pending?.code === 'VERIFY_STALLED')
+  assert.match(f.snapshot().tasks[0].supervision.pending.reason, /熔断/)
+  assert.match(f.snapshot().tasks[0].supervision.pending.reason, /test=failed/)
+
+  // 4th attempt is blocked directly in guardChild
+  assert.match(f.engine.guardChild({ agent: child, name: 'devflow_verify', callId: 'cv-4', arguments: { prd: 'prd.md' } }), /熔断/)
+
+  // Successful edit clears the worker verify block
+  const editExec = { agent: child, name: 'edit', callId: 'c-edit', arguments: { file_path: 'src/app.js' } }
+  assert.equal(f.engine.guardChild(editExec), undefined)
+  f.engine.observe(editExec, { isError: false, content: [{ type: 'text', text: 'edited' }] })
+  assert.equal(f.engine.guardChild({ agent: child, name: 'devflow_verify', callId: 'cv-5', arguments: { prd: 'prd.md' } }), undefined)
+})

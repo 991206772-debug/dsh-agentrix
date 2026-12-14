@@ -2,7 +2,7 @@
 
 多 Agent 编排与验收。
 
-1.8.14 适配了新版 DSH `ToolRegistry` 批量执行与工具裁剪接口（透传嵌套错误原因、兼容 `strict` 并发验证放行并排除保留名 `run_code`），补齐了 `delegation_wait` 防空转/防死锁、`agent/turn-stopping` 计划级恢复上限与专用验证基础设施错误判定、独审动态必填 schema 与 4 次校验熔断保草稿、`delegation_control` 角色隔离与非严格模式 `takeover` 责任转移（须走正规 `delegation_verify`/`delegation_review` 验收并在验收面板区分展示）、新任务显式必填 `reviewPolicy`/`reviewReason`、独立审查上下文喂料、等待通知去重与已验收任务摘要折叠，同时在实时进度与验收卡中隐藏已取消任务。跨会话残留写锁修复、多问题一次校验返回与独立验收页签继续保留。
+1.8.15 新增需求开工转阶段（如 `readyForBuild: true` 获批转入实施时）一次性委派重评估提醒（不阻断小需求直做），以及面向主控直干与受管子代理的稳定核验进展指纹防空转检测与熔断（忽略 `jobId`/时间戳等易变字段、支持异步终态 `jobId` 去重与嵌套 `scope.prd` / `requirementEvidence.inputSha256`，连续 2 次无进展提醒切换策略或改用 `checkOnly: true`，第 3 次触发熔断并列出阻塞项，修改代码或进展变化立即清零）。1.8.14 的新版 DSH `ToolRegistry` 适配、`delegation_wait` 防死锁、独审动态 schema 熔断、非严格 `takeover` 正规验收及显式 `reviewPolicy`/`reviewReason` 继续保留。
 
 插件会跟踪转入后台的验收命令，实际退出后把结果回填原任务卡。重载后会核对原作业与产物。桌面端点一次确认即可取消当前计划，并停止已登记的后台作业。
 

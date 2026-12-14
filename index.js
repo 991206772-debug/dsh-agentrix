@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { createOrchestrator, OPTION_RANGES, orchestrationOptions, REVIEWER_MODEL_POLICY, COORDINATION_POLICY_VERSION, validateModelRoute } from './orchestrator.js'
 import { atomicReplace, createRuntimeStore } from './runtime-store.js'
+import { observeVerifyProgress, verifyBlockReason } from './supervision.js'
 import { reportedExitCode } from './verification.js'
 
 export const inject = ['tools']
@@ -427,6 +428,7 @@ export function apply(ctx) {
         sessionId,
         delegationPending: new Map(),
         execution: null,
+        verifySupervision: {},
         activeCalls: new Map(),
         delegationAvailability: null,
       }
@@ -445,6 +447,7 @@ export function apply(ctx) {
         state.execution.requestId = context.source?.messageId ?? null
         if (previousId !== context.source?.messageId) { state.execution.unresolvedChanges = []; state.execution.repairUsed = 0 }
       }
+      if (previousId !== context.source?.messageId) state.verifySupervision = {}
       notifyState(id)
     },
     onDelegated: id => { stateOf(id).delegated++ } })
@@ -581,6 +584,12 @@ export function apply(ctx) {
       observeCoordinatorCall(exec, state)
       return undefined
     }
+    const verifyBlock = current.enabled ? verifyBlockReason(state.verifySupervision, exec) : undefined
+    if (verifyBlock) {
+      state.denied++; state.turnDenied++
+      state.last = { tool: name, kind: 'verify-stalled', message: verifyBlock, at: Date.now() }
+      return verifyBlock
+    }
     if (current.enabled && current.delegationTools.includes(name)) {
       state.denied++; state.turnDenied++
       const message = '[DSH Agentrix] 请用 delegation_plan({decisionReason,start:true,...}) 一次建卡并派发，应用角色模型、并发限制和验收流程。已有未启动计划才用 delegation_run。读取与准备工具仍可继续使用。'
@@ -628,27 +637,102 @@ export function apply(ctx) {
   const offDecisionRecovery = ctx.on('tools/post-execute', async (exec, result, next) => {
     const decision = await next()
     const denied = missingDecisionCalls.delete(exec) && result.isError
-    const reminder = current.mode === 'auto' && result.isError === false && current.gatedTools.includes(exec.name) && roleOf(exec)?.worker === false
-    if ((!denied && !reminder) || decision.kind !== 'accept' || !current.enabled || exec.signal?.aborted) return decision
-    try {
-      await ready
-      if (reminder && !orchestration.pendingMessages(exec.agent.id).length) return decision
-      if (!current.enabled || exec.signal?.aborted || !await orchestration.recoverDecision(exec.agent.id) || exec.signal?.aborted) return decision
-    } catch (error) {
-      if (!denied) return decision
-      return { ...decision, content: [...(decision.content ?? result.content), { type: 'text',
-        text: '自动纠正记录未能保存，本次操作仍未执行：' + (error instanceof Error ? error.message : String(error)) }] }
+    const role = roleOf(exec)
+    const reminder = current.mode === 'auto' && result.isError === false && current.gatedTools.includes(exec.name) && role?.worker === false
+    if (decision.kind !== 'accept' || !current.enabled || exec.signal?.aborted) return decision
+
+    if (role?.worker === true) {
+      const workerVerify = orchestration.observeWorkerVerify?.(exec, result)
+      if (!workerVerify?.alert) return decision
+      return {
+        ...decision,
+        additionalContexts: [...(decision.additionalContexts ?? []), {
+          id: randomUUID(),
+          role: 'user',
+          source: { kind: workerVerify.alert.code === 'VERIFY_STALLED' ? 'delegation-verify-stalled' : 'delegation-verify-notice' },
+          content: [{ type: 'text', text: workerVerify.alert.reason }],
+        }],
+      }
     }
-    return { ...decision, additionalContexts: [...(decision.additionalContexts ?? []), {
-      id: randomUUID(), role: 'user', source: { kind: 'delegation-decision-recovery' }, content: [{ type: 'text', text:
-        (denied ? `[DSH Agentrix] 刚才的 ${exec.name} 未执行。下一步先补需求关联和执行判断，不能把策略拦截当作路径错误继续扩大搜索范围。\n`
-          : `[DSH Agentrix] 刚才的 ${exec.name} 已成功执行，原工具结果有效。当前仍有未登记消息，请在下一步原有流程中先登记消息关系和真实执行判断；不要重复已成功的操作，不另开分类代理。\n`) +
-        orchestration.decisionGuidance(exec.agent.id) }],
-    }] }
+
+    const extraContexts = []
+    if (role?.worker === false) {
+      try {
+        await ready
+      } catch { /* ignore ready failure for optional phase/verify hints unless decision recovery fails below */ }
+      if (!current.enabled || exec.signal?.aborted) return decision
+      orchestration.observePhaseSignal?.(exec, result)
+      if (current.mode !== 'strict' && result.isError === false && current.gatedTools.includes(exec.name)) {
+        const phaseNotice = orchestration.consumePhaseReassess?.(exec.agent.id)
+        if (phaseNotice) {
+          extraContexts.push({
+            id: randomUUID(), role: 'user', source: { kind: 'delegation-phase-reassess' },
+            content: [{ type: 'text', text: phaseNotice }],
+          })
+        }
+      }
+      const state = stateOf(role.agentId)
+      const verifyOutcome = observeVerifyProgress(state.verifySupervision ??= {}, exec, result, Date.now())
+      if (verifyOutcome?.alert) {
+        state.last = {
+          tool: exec.name,
+          kind: verifyOutcome.alert.code === 'VERIFY_STALLED' ? 'verify-stalled' : 'verify-notice',
+          message: verifyOutcome.alert.reason,
+          at: Date.now(),
+        }
+        notifyState(role.agentId)
+        extraContexts.push({
+          id: randomUUID(),
+          role: 'user',
+          source: { kind: verifyOutcome.alert.code === 'VERIFY_STALLED' ? 'delegation-verify-stalled' : 'delegation-verify-notice' },
+          content: [{ type: 'text', text: verifyOutcome.alert.reason }],
+        })
+      }
+    }
+
+    if (denied || reminder) {
+      let shouldRecover = true
+      try {
+        await ready
+        if (reminder && !orchestration.pendingMessages(exec.agent.id).length) shouldRecover = false
+        else if (!current.enabled || exec.signal?.aborted || !await orchestration.recoverDecision(exec.agent.id) || exec.signal?.aborted) shouldRecover = false
+      } catch (error) {
+        if (denied) {
+          return { ...decision, content: [...(decision.content ?? result.content), { type: 'text',
+            text: '自动纠正记录未能保存，本次操作仍未执行：' + (error instanceof Error ? error.message : String(error)) }] }
+        }
+        shouldRecover = false
+      }
+      if (shouldRecover) {
+        extraContexts.push({
+          id: randomUUID(), role: 'user', source: { kind: 'delegation-decision-recovery' }, content: [{ type: 'text', text:
+            (denied ? `[DSH Agentrix] 刚才的 ${exec.name} 未执行。下一步先补需求关联和执行判断，不能把策略拦截当作路径错误继续扩大搜索范围。\n`
+              : `[DSH Agentrix] 刚才的 ${exec.name} 已成功执行，原工具结果有效。当前仍有未登记消息，请在下一步原有流程中先登记消息关系和真实执行判断；不要重复已成功的操作，不另开分类代理。\n`) +
+            orchestration.decisionGuidance(exec.agent.id) }],
+        })
+      }
+    }
+
+    return extraContexts.length
+      ? { ...decision, additionalContexts: [...(decision.additionalContexts ?? []), ...extraContexts] }
+      : decision
   }, { global: true })
 
   const offResult = ctx.on('tools/result', (exec, result) => {
     orchestration.observe(exec, result)
+    const role = roleOf(exec)
+    if (current.enabled && role?.worker === false) {
+      const coordState = stateOf(role.agentId)
+      const verifyOutcome = observeVerifyProgress(coordState.verifySupervision ??= {}, exec, result, Date.now())
+      if (verifyOutcome?.alert) {
+        coordState.last = {
+          tool: exec.name,
+          kind: verifyOutcome.alert.code === 'VERIFY_STALLED' ? 'verify-stalled' : 'verify-notice',
+          message: verifyOutcome.alert.reason,
+          at: Date.now(),
+        }
+      }
+    }
     notifyState(exec.agent?.id)
     const state = states.get(String(exec.agent?.id ?? ''))
     const call = state?.activeCalls.get(exec.callId)

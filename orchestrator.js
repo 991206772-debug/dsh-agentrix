@@ -4,11 +4,11 @@ import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { createTaskRecords } from './task-records.js'
 import { buildCompletion, completionText, incompleteReason, RECOVERY_LIMIT, deliveryOptions, buildDelivery, deliveryText } from './completion.js'
-import { startSupervision, observeTool, observeUsage, observeRequest, SUPERVISION_POLICY } from './supervision.js'
+import { startSupervision, observeTool, observeUsage, observeRequest, observeVerifyProgress, verifyBlockReason, SUPERVISION_POLICY } from './supervision.js'
 import { createUsageLedger } from './usage.js'
 import { createRuntimeStore } from './runtime-store.js'
 import { evidenceKind, assertCriterionEvidence, snapshotArtifacts, assertArtifactsCurrent,
-  isShell, commandActive, foregroundOutcome, backgroundOutcome } from './verification.js'
+  isShell, commandActive, foregroundOutcome, backgroundOutcome, reportedExitCode } from './verification.js'
 import { normalizeRequirements, preserveRequirements, requirementCoverage, extendRequirements } from './requirements.js'
 
 export const DEFAULT_OPTIONS = Object.freeze({
@@ -1409,7 +1409,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     }
     for (const task of copy.tasks) for (const check of task.checks) delete check.verifying
     if (!persist) for (const task of targetsOf(copy)) if (task.supervision) {
-      delete task.supervision.evidenceIndex; delete task.supervision.recentObservations
+      delete task.supervision.evidenceIndex; delete task.supervision.recentObservations; delete task.supervision.verifyIndex
     }
     copy.activationBudget = budget
     delete copy.pendingMessages
@@ -1905,7 +1905,8 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     if (relation === 'new' && message && (!pendingPlan(parent.id) || plan.source?.messageId === source.messageId)) {
       next.requestMessageStartId = requestInputStart(entry, parent.session, source.messageId)
     }
-    if (relation === 'new' && entry.source?.messageId !== source.messageId) delete next.requirements
+    if (relation === 'new' && entry.source?.messageId !== source.messageId) { delete next.requirements; delete next.phaseTransition }
+    if (changes && next.phaseTransition?.pending) next.phaseTransition = { ...next.phaseTransition, pending: false, resolvedAt: at }
     if (message && next.argumentRecovery?.requestId === message.messageId) next.argumentRecovery = { ...next.argumentRecovery, requestId: source.messageId }
     if (message) {
       next.messages = entry.messages.map(item => item.messageId === message.messageId ? { ...item, resolution } : item)
@@ -2537,8 +2538,73 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     pumping = operation.catch(error => { storageError = messageOf(error) })
     return operation
   }
+  const PHASE_NON_SIGNAL_TOOLS = new Set(['read', 'grep', 'glob', 'write', 'edit', 'apply_patch', 'multi_edit', 'notebook_edit', 'str_replace_editor', 'pwsh', 'bash'])
+  function extractPhaseTransitionSignal(exec, result) {
+    const name = String(exec?.name ?? '')
+    if (!name || PHASE_NON_SIGNAL_TOOLS.has(name) || name.startsWith('delegation_')) return false
+    if (!result || result.isError) return false
+    const text = textOf(result.content)
+    if (reportedExitCode(result, text) !== 0) return false
+    let data = result.value && typeof result.value === 'object' && !Array.isArray(result.value) ? result.value : null
+    if (!data) {
+      const trimmed = text.trim()
+      if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+        try {
+          const parsed = JSON.parse(trimmed)
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) data = parsed
+        } catch { /* ignore non-JSON text */ }
+      }
+    }
+    if (!data) return false
+    if (data.readyForBuild === true || data.ready_for_build === true || data.canStartBuild === true) return true
+    const phase = String(data.phase ?? data.nextPhase ?? data.stage ?? '').trim().toLowerCase()
+    return ['build', 'implementation'].includes(phase) && (data.approved === true || data.passed === true || data.ready === true)
+  }
+  function observePhaseSignal(exec, result) {
+    const sessionId = exec?.agent?.id
+    if (!sessionId || closed || getConfig().enabled === false || getConfig().mode === 'strict') return false
+    if (expectedRoutes.has(sessionId)) return false
+    const header = exec.agent?.session?.header ?? service('sessions')?.get(sessionId)?.header ?? {}
+    if (isSubagentHeader(header)) return false
+    if (!extractPhaseTransitionSignal(exec, result)) return false
+    const decision = decisionFor(sessionId), plan = plans.get(sessionId), source = sourceOf(sessionId)
+    if (!decision || decision.mode !== 'direct' || !source?.messageId) return false
+    if (plan && isCurrentPlan(plan) && !['accepted', 'cancelled'].includes(planStatus(plan))) return false
+    const entry = decisions.get(sessionId)
+    if (!entry) return false
+    if (entry.phaseTransition?.requestId === source.messageId &&
+      (entry.phaseTransition.pending || entry.phaseTransition.consumedAt || entry.phaseTransition.resolvedAt)) return false
+    entry.phaseTransition = { requestId: source.messageId, tool: exec.name, callId: exec.callId ?? null, at: Date.now(), pending: true, consumedAt: null, resolvedAt: null }
+    backgroundSave()
+    onChange(sessionId)
+    return true
+  }
+  function consumePhaseReassess(sessionId) {
+    if (!sessionId || closed || getConfig().enabled === false || getConfig().mode === 'strict') return null
+    const entry = decisions.get(sessionId), phase = entry?.phaseTransition
+    if (!phase?.pending) return null
+    const decision = decisionFor(sessionId), plan = plans.get(sessionId), source = sourceOf(sessionId)
+    const applicable = Boolean(decision?.mode === 'direct' && source?.messageId && phase.requestId === source.messageId &&
+      (!plan || !isCurrentPlan(plan) || ['accepted', 'cancelled'].includes(planStatus(plan))))
+    if (!applicable) {
+      phase.pending = false; phase.resolvedAt = Date.now()
+      backgroundSave()
+      return null
+    }
+    phase.pending = false
+    phase.consumedAt = Date.now()
+    backgroundSave()
+    onChange(sessionId)
+    return '[DSH Agentrix] 需求已转入编码实施阶段，请按当前实际任务范围（是否存在多个可独立并行的业务切片、共享前提是否验证、能否划清零重叠文件边界）重新评估执行方式：如需委派可复用 delegation_decide({relation:"update",mode:"delegate",reason:...}) 或直接 delegation_plan({relation:"update",decisionReason:...,start:true,...})；若属小需求或需单步直做，当前操作有效，可继续直做。'
+  }
+  function observeWorkerVerify(exec, result) {
+    const expected = expectedRoutes.get(exec?.agent?.id)
+    if (!expected || !expected.task.supervision || !LIVE.includes(expected.task.status)) return null
+    return observeVerifyProgress(expected.task.supervision, exec, result, Date.now())
+  }
   function observe(exec, result) {
     observeCoordinationResult(exec, result)
+    observePhaseSignal(exec, result)
     const childPlan = [...plans.values()].find(plan => targetsOf(plan).some(task => task.childId === exec.agent?.id && LIVE.includes(task.status)))
     if (childPlan) {
       const task = targetsOf(childPlan).find(task => task.childId === exec.agent.id)
@@ -3529,6 +3595,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
           progressAt: state.lastProgressAt ?? state.startedAt, requestCount: state.metrics.requests }
         if (previous) {
           if (!previous.advisory) state.used++
+          if (previous.code === 'VERIFY_STALLED' || previous.code === 'VERIFY_STALLED_NOTICE') state.verifyProgress = null
           state.pending = null; state.failure = null
         }
         if (previous || wasQueued || isSteerPending(target)) scheduleSupervision(plan, target, live.get(targetKey(plan, target)))
@@ -4033,6 +4100,8 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
       const entry = decisions.get(parent.id) ?? { sessionId: parent.id, source: clone(source), revision: clone(source) }
       decisions.set(parent.id, { ...entry, requirements: { requestId: source.messageId, items: clone(validated.requirements) } })
     }
+    const currentEntry = decisions.get(parent.id)
+    if (currentEntry?.phaseTransition?.pending) currentEntry.phaseTransition = { ...currentEntry.phaseTransition, pending: false, resolvedAt: Date.now() }
     const routing = getRoute(parent.id)
     const sessionTitle = service('sessionTitle')?.get(parent.session)?.title
     const plan = { ...validated, protocolVersion: 2, decisionProtocolVersion: 2, messageResolution: clone(decisions.get(parent.id)?.messageResolution ?? null), decision: decisionCurrent(parent.id) ? decisionFor(parent.id) : null,
@@ -4340,7 +4409,7 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
     return clone([...byReceipt.values()].sort((a, b) => (a.messageSeq ?? Infinity) - (b.messageSeq ?? Infinity)))
   }
   return {
-    ready, snapshot, observe, allowsVerification, decisionFor, decisionCurrent, decisionGuidance, recoverDecision, sourceOf, revisionOf,
+    ready, snapshot, observe, observePhaseSignal, consumePhaseReassess, observeWorkerVerify, allowsVerification, decisionFor, decisionCurrent, decisionGuidance, recoverDecision, sourceOf, revisionOf,
     refreshCoordinationTools, guardCoordination, coordinatorWriteBlock, recordCoordinationFailure, modelRoutingState, checkGuidance, teamGuidance,
     isToolHiddenByPolicy(sessionId, name) {
       return ['delegation_verify', 'delegation_review'].includes(name) && Boolean(coordinationRestrictions.get(sessionId)?.names.includes(name))
@@ -4357,6 +4426,8 @@ export function createOrchestrator({ ctx, file, getConfig, getSource = () => nul
         ? '[DSH Agentrix] 报告已提交，子回合正在结束，不能继续执行工具。' : '[DSH Agentrix] 报告正在确认，不能继续执行工具。'
       if (!expected) return undefined
       if (exec.name === 'delegation_checkpoint' && task.supervision?.checkpointRecovery?.suspended) return '[DSH Agentrix] ' + CHECKPOINT_SUSPENDED_GUIDANCE
+      const verifyBlock = verifyBlockReason(task.supervision, exec)
+      if (verifyBlock) return verifyBlock
       if (exec.name === 'list_subagent_models') return '[DSH Agentrix] 执行者沿用已校验的启动模型，不用原生模型查询重新判断或切换；模型问题通过 delegation_report 报告主控。'
       if (task.protocolVersion >= 2 && exec.name === 'send_message') return '[DSH Agentrix] 托管任务必须通过 delegation_report 提交正式报告；普通消息不能代替报告。'
       if (COORDINATOR_TOOLS.has(exec.name)) return '[DSH Agentrix] 此入口仅供主控。子代理读取使用 read/grep/glob，阶段进度使用 delegation_checkpoint，最终结果使用 delegation_report。'

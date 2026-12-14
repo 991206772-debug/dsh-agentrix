@@ -1586,3 +1586,125 @@ test('failed apply_patch tracks actual patch targets and clears once the target 
     assert.deepEqual(state.execution.unresolvedChanges, [])
   } finally { await h.close() }
 })
+
+test('PRD build approval triggers a one-time phase reassessment reminder on the next gated write without blocking small direct work', async () => {
+  const h = await host('auto'); await h.state()
+  try {
+    h.turn('先编写并评审 PRD 文档', 'req-prd')
+    await h.decide('需求阶段先直接起草 PRD 文档。', 'new')
+
+    // Reading a file mentioning readyForBuild must NOT arm a phase transition
+    assert.equal(h.call('read', 'read-doc', h.agent, { file_path: 'docs/prd.md' }), undefined)
+    h.emit('tools/result', { name: 'read', callId: 'read-doc', agent: h.agent, arguments: { file_path: 'docs/prd.md' } },
+      { isError: false, content: [{ type: 'text', text: JSON.stringify({ readyForBuild: true }) }] })
+    assert.equal(h.call('write', 'write-prd', h.agent, { file_path: 'docs/prd.md' }), undefined)
+    const prdWritePost = await h.post('write-prd', 'ok', false)
+    assert.equal(prdWritePost.additionalContexts, undefined)
+
+    // User approves PRD and switches to build phase; coordinator keeps direct via continue
+    h.turn('PRD 已确认，开始开工实现', 'msg-approve')
+    await h.definitions.get('delegation_decide').execute({ relation: 'continue', messageId: 'msg-approve' },
+      { agent: h.agent, callId: 'decide-continue', signal: new AbortController().signal })
+
+    // devflow_prd_check returns readyForBuild: true
+    assert.equal(h.call('devflow_prd_check', 'prd-check-1', h.agent, { prd: 'docs/prd.md' }), undefined)
+    h.emit('tools/result', { name: 'devflow_prd_check', callId: 'prd-check-1', agent: h.agent, arguments: { prd: 'docs/prd.md' } },
+      { isError: false, value: { ok: true, readyForBuild: true }, content: [{ type: 'text', text: '{"ok":true,"readyForBuild":true}' }] })
+
+    // Next gated write is ALLOWED (not blocked!) and receives a one-time friendly phase reassessment reminder
+    assert.equal(h.call('write', 'build-write-1', h.agent, { file_path: 'src/small-fix.js' }), undefined)
+    const firstBuildPost = await h.post('build-write-1', 'written', false)
+    assert.equal(firstBuildPost.additionalContexts?.length, 1)
+    assert.equal(firstBuildPost.additionalContexts[0].source.kind, 'delegation-phase-reassess')
+    assert.match(firstBuildPost.additionalContexts[0].content[0].text, /需求已转入编码实施阶段/)
+    assert.match(firstBuildPost.additionalContexts[0].content[0].text, /delegation_decide\(\{?relation:"update"/)
+    assert.match(firstBuildPost.additionalContexts[0].content[0].text, /delegation_plan\(.*start:true/)
+    assert.match(firstBuildPost.additionalContexts[0].content[0].text, /小需求或需单步直做.*可继续直做/)
+
+    // Subsequent edits in the same small direct task are neither blocked nor reminded again
+    assert.equal(h.call('edit', 'build-edit-2', h.agent, { file_path: 'src/small-fix.js' }), undefined)
+    const secondBuildPost = await h.post('build-edit-2', 'edited', false)
+    assert.equal(secondBuildPost.additionalContexts, undefined)
+
+    // Re-running devflow_prd_check on the same request does not re-arm the consumed one-time reminder
+    h.emit('tools/result', { name: 'devflow_prd_check', callId: 'prd-check-2', agent: h.agent, arguments: { prd: 'docs/prd.md' } },
+      { isError: false, value: { ok: true, readyForBuild: true }, content: [{ type: 'text', text: '{"ok":true,"readyForBuild":true}' }] })
+    assert.equal(h.call('edit', 'build-edit-3', h.agent, { file_path: 'src/small-fix.js' }), undefined)
+    assert.equal((await h.post('build-edit-3', 'edited', false)).additionalContexts, undefined)
+
+    // Starting a new request and updating via delegation_decide clears pending reassessment without emitting stale reminder
+    h.turn('开始第二个模块需求', 'req-2')
+    await h.decide('先写第二个模块 PRD。', 'new')
+    h.emit('tools/result', { name: 'devflow_prd_check', callId: 'prd-check-req2', agent: h.agent, arguments: { prd: 'docs/prd2.md' } },
+      { isError: false, value: { readyForBuild: true }, content: [{ type: 'text', text: '{"readyForBuild":true}' }] })
+    await h.definitions.get('delegation_decide').execute({ relation: 'update', mode: 'direct', reason: '只有单文件小改动，重判后仍直做。' },
+      { agent: h.agent, callId: 'decide-reassess', signal: new AbortController().signal })
+    assert.equal(h.call('write', 'req2-write', h.agent, { file_path: 'src/req2.js' }), undefined)
+    assert.equal((await h.post('req2-write', 'written', false)).additionalContexts, undefined)
+  } finally { await h.close() }
+})
+
+test('direct coordinator verification loop warns at 2, trips circuit breaker at 3, blocks 4th, ignores jobId polling, and resets on edit', async () => {
+  const h = await host('auto'); await h.state()
+  try {
+    h.turn('直接修改并核验项目', 'req-verify')
+    await h.decide('主控直接完成并核验。', 'new')
+
+    // Polling an in-progress jobId never triggers notices or blocks
+    for (let i = 0; i < 4; i++) {
+      assert.equal(h.call('devflow_verify', 'poll-' + i, h.agent, { jobId: 'job-active' }), undefined)
+      const pollBody = JSON.stringify({ jobId: 'job-active', status: 'running', prd: 'prd.md' })
+      const postRes = await h.post('poll-' + i, pollBody, false)
+      assert.equal(postRes.additionalContexts, undefined)
+      h.emit('tools/result', { name: 'devflow_verify', callId: 'poll-' + i, agent: h.agent, arguments: { jobId: 'job-active' } },
+        { isError: false, content: [{ type: 'text', text: pollBody }] })
+    }
+
+    const runVerify = async (callId, jobId, ts, testStatus = 'failed') => {
+      const args = { prd: 'prd.md' }
+      assert.equal(h.call('devflow_verify', callId, h.agent, args), undefined)
+      const payload = {
+        jobId,
+        timestamp: ts,
+        receiptPath: `/tmp/${jobId}.json`,
+        prd: 'prd.md',
+        inputSha256: 'hash-123',
+        build: { status: 'passed' },
+        test: { status: testStatus },
+        hygiene: { status: 'passed' },
+        acceptance: { pendingIds: ['AC-1'] },
+      }
+      const postRes = await h.post(callId, JSON.stringify(payload), false)
+      h.emit('tools/result', { name: 'devflow_verify', callId, agent: h.agent, arguments: args },
+        { isError: false, value: payload, content: [{ type: 'text', text: JSON.stringify(payload) }] })
+      return postRes
+    }
+
+    // 1st run -> no warning
+    assert.equal((await runVerify('v-1', 'j-1', '2026-12-14T10:00:00Z')).additionalContexts, undefined)
+    // 2nd identical fingerprint -> advisory reminder with checkOnly suggestion
+    const second = await runVerify('v-2', 'j-2', '2026-12-14T10:01:00Z')
+    assert.equal(second.additionalContexts?.length, 1)
+    assert.equal(second.additionalContexts[0].source.kind, 'delegation-verify-notice')
+    assert.match(second.additionalContexts[0].content[0].text, /checkOnly:\s*true/)
+    // 3rd identical fingerprint -> circuit breaker context listing blockers
+    const third = await runVerify('v-3', 'j-3', '2026-12-14T10:02:00Z')
+    assert.equal(third.additionalContexts?.length, 1)
+    assert.equal(third.additionalContexts[0].source.kind, 'delegation-verify-stalled')
+    assert.match(third.additionalContexts[0].content[0].text, /熔断/)
+    assert.match(third.additionalContexts[0].content[0].text, /test=failed/)
+    assert.match(third.additionalContexts[0].content[0].text, /AC-1/)
+
+    // 4th attempt is blocked in tools/guard before execution
+    assert.match(h.call('devflow_verify', 'v-4-blocked', h.agent, { prd: 'prd.md' }), /熔断/)
+
+    // A successful code edit clears the block & count
+    assert.equal(h.call('edit', 'fix-code', h.agent, { file_path: 'src/app.js' }), undefined)
+    assert.equal((await h.post('fix-code', 'updated', false)).additionalContexts, undefined)
+    h.emit('tools/result', { name: 'edit', callId: 'fix-code', agent: h.agent, arguments: { file_path: 'src/app.js' } },
+      { isError: false, content: [{ type: 'text', text: 'updated' }] })
+
+    // Next verify is allowed again and starts fresh at count = 1
+    assert.equal((await runVerify('v-5', 'j-5', '2026-12-14T10:03:00Z')).additionalContexts, undefined)
+  } finally { await h.close() }
+})
